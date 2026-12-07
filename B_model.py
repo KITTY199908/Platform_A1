@@ -1,5 +1,5 @@
 '''
-Q7.CSV初始化参数模型，
+Q7.CSV初始化参数模型
 
 
 
@@ -380,7 +380,10 @@ class OptimWorker:
         pred = ch_out.sum(dim=1, keepdim=True)   #B*192
 
         force_weight = 1.0 / (Y.squeeze(1) + 1.0)
-        mse = torch.mean((pred - Y) ** 2 * force_weight * self.weights)
+        mse = torch.mean((pred - Y) ** 2 
+                         * force_weight 
+                         * self.weights
+                        )
 
         neg_penalty = torch.mean(torch.relu(-ch_out))
 

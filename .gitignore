@@ -1,0 +1,16 @@
+# 忽略所有 CSV 数据文件
+*.csv
+
+# 忽略 VS Code 配置文件夹
+.vscode/
+
+# 忽略调试产生的文件夹
+optimization_debug/
+optimization_debug_matlab/
+
+# 忽略 Python 缓存
+__pycache__/
+*.pyc
+
+# 忽略 MATLAB 自动保存文件
+*.asv
