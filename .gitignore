@@ -3,10 +3,7 @@
 
 # 忽略 VS Code 配置文件夹
 .vscode/
-
-# 忽略调试产生的文件夹
-optimization_debug/
-optimization_debug_matlab/
+备份/
 
 # 忽略 Python 缓存
 __pycache__/
@@ -14,3 +11,15 @@ __pycache__/
 
 # 忽略 MATLAB 自动保存文件
 *.asv
+
+# 忽略 doc 自动保存文件
+*.doc
+*.docx
+~$*
+
+# -------------------------
+# 忽略各种 debug 文件夹 (新增通配符)
+# -------------------------
+*debug*/
+*_debug/
+

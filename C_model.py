@@ -42,12 +42,16 @@ N_STARTS = 10              #起点数
 
 # 训练策略
 MIN_K_GAP = 25.0
+SLOPE_ORDER_WEIGHT = 2.0
 WARMUP_RATIO = 0.10
 FREEZE_K_RATIO = 0.30
 EVAL_EVERY = 100
 LBFGS_STEPS = 60
 VAL_RATIO = 0.20
 PATIENCE = 10
+SPLIT_MODE = "group"
+GROUP_LOW_FORCE_THRESHOLD = 0.15
+GROUP_MIN_REST_SAMPLES = 3
 
 RANDOM_SEED = 42
 DEVICE = torch.device("cuda" if torch.cuda.is_available() else "cpu")
@@ -211,6 +215,133 @@ def load_training_data(path):
     return X, y
 
 
+def build_loading_groups(
+    y,
+    low_force_threshold=GROUP_LOW_FORCE_THRESHOLD,
+    min_rest_samples=GROUP_MIN_REST_SAMPLES,
+):
+    """
+    按连续加载片段分组。
+
+    数据顺序被视为采集顺序；持续至少 min_rest_samples 个采样点的低力段
+    被视为一次加载结束和下一次加载开始。这样同一加载过程中的相邻样本不会
+    同时出现在训练集和验证集。
+    """
+    y = np.asarray(y, dtype=np.float32).reshape(-1)
+    if len(y) == 0:
+        return []
+
+    low_force = y <= float(low_force_threshold)
+    transitions = np.diff(np.r_[False, low_force, False].astype(np.int8))
+    run_starts = np.flatnonzero(transitions == 1)
+    run_ends = np.flatnonzero(transitions == -1)
+
+    boundaries = [0]
+    boundaries.extend(
+        int(start)
+        for start, end in zip(run_starts, run_ends)
+        if end - start >= int(min_rest_samples)
+    )
+    boundaries.append(len(y))
+    boundaries = sorted(set(boundaries))
+
+    groups = [
+        np.arange(boundaries[i], boundaries[i + 1], dtype=np.int64)
+        for i in range(len(boundaries) - 1)
+    ]
+    return [group for group in groups if len(group) > 0]
+
+
+def split_train_validation(
+    y,
+    val_ratio,
+    rng,
+    split_mode=SPLIT_MODE,
+):
+    """返回训练/验证索引；group 模式按完整加载片段进行分层划分。"""
+    y = np.asarray(y, dtype=np.float32).reshape(-1)
+    n_samples = len(y)
+    if n_samples < 3:
+        raise ValueError("有效样本少于3条，无法划分训练集和验证集。")
+
+    if split_mode == "random":
+        indices = rng.permutation(n_samples)
+        n_val = max(2, int(val_ratio * n_samples))
+        n_val = min(n_val, n_samples - 1)
+        return indices[n_val:], indices[:n_val], {"mode": "random"}
+
+    if split_mode != "group":
+        raise ValueError(f"未知数据划分模式：{split_mode}")
+
+    groups = build_loading_groups(y)
+    if len(groups) < 2:
+        raise ValueError("只识别到1个连续加载片段，无法进行分组验证。")
+
+    force_bins = np.digitize(y, [1.0, 5.0, 15.0])
+    total_bin_counts = np.bincount(force_bins, minlength=4)
+    group_bin_counts = np.zeros((len(groups), 4), dtype=np.int64)
+    group_sizes = np.asarray([len(group) for group in groups], dtype=np.int64)
+    for i, group in enumerate(groups):
+        group_bin_counts[i] = np.bincount(
+            force_bins[group], minlength=4
+        )
+
+    target_bin_counts = float(val_ratio) * total_bin_counts
+    target_size = float(val_ratio) * n_samples
+    target_group_count = max(1, int(round(float(val_ratio) * len(groups))))
+    min_groups = max(1, target_group_count - 2)
+    max_groups = min(len(groups) - 1, target_group_count + 3)
+
+    # 随机搜索若干个“完整片段子集”，同时匹配样本比例和力值分布。
+    selection_seed = int(rng.integers(0, np.iinfo(np.uint32).max))
+    selection_rng = np.random.default_rng(selection_seed)
+    trials_per_size = max(300, min(1500, 40 * len(groups)))
+    best_score = float("inf")
+    best_indices = None
+
+    for group_count in range(min_groups, max_groups + 1):
+        for _ in range(trials_per_size):
+            candidate = selection_rng.choice(
+                len(groups), size=group_count, replace=False
+            )
+            candidate_counts = group_bin_counts[candidate].sum(axis=0)
+            candidate_size = group_sizes[candidate].sum()
+            bin_error = np.sum(
+                np.abs(candidate_counts - target_bin_counts)
+                / np.maximum(target_bin_counts, 1.0)
+            )
+            size_error = abs(candidate_size - target_size) / max(target_size, 1.0)
+            rare_bin_miss = np.sum(
+                (target_bin_counts >= 5.0) & (candidate_counts == 0)
+            )
+            score = bin_error + size_error + 2.0 * rare_bin_miss
+            if score < best_score:
+                best_score = score
+                best_indices = candidate
+
+    if best_indices is None:
+        raise RuntimeError("未能构造有效的分组验证集。")
+
+    selected = np.zeros(len(groups), dtype=bool)
+    selected[best_indices] = True
+
+    val_idx = np.sort(
+        np.concatenate([groups[i] for i in np.flatnonzero(selected)])
+    )
+    train_mask = np.ones(n_samples, dtype=bool)
+    train_mask[val_idx] = False
+    train_idx = np.flatnonzero(train_mask)
+
+    if len(train_idx) == 0 or len(val_idx) == 0:
+        raise ValueError("分组划分产生了空训练集或空验证集。")
+
+    return train_idx, val_idx, {
+        "mode": "group",
+        "n_groups": len(groups),
+        "n_val_groups": int(selected.sum()),
+    }
+
+
 # ============================================================
 # 3. 可学习分段线性模型
 # ============================================================
@@ -226,7 +357,8 @@ class LearnableHingeModel(nn.Module):
              + (s4-s3)*ReLU(x-k3)
 
     所有通道力值求和，得到传感器合力。
-    b 恒为0；斜率通过 Softplus 保证非负；
+    b 恒为0；斜率通过 Softplus 保证非负；损失中的相对软约束
+    保持 s1 <= s2 <= s3 <= s4，用于表达 ADC(F) 饱和。
     拐点通过 Sigmoid 限制在 [0, ADC_MAX_VALUE]。
     """
 
@@ -333,6 +465,7 @@ class LearnableHingeModel(nn.Module):
 
 class OptimWorker:
     MIN_K_GAP = MIN_K_GAP
+    SLOPE_ORDER_WEIGHT = SLOPE_ORDER_WEIGHT
     WARMUP_RATIO = WARMUP_RATIO
     FREEZE_K_RATIO = FREEZE_K_RATIO
     EVAL_EVERY = EVAL_EVERY
@@ -340,7 +473,18 @@ class OptimWorker:
     VAL_RATIO = VAL_RATIO
     PATIENCE = PATIENCE
 
-    def __init__(self, X, y, init_params, epochs, lr, reg, n_starts):
+    def __init__(
+        self,
+        X,
+        y,
+        init_params,
+        epochs,
+        lr,
+        reg,
+        n_starts,
+        split_mode=SPLIT_MODE,
+        slope_order_weight=SLOPE_ORDER_WEIGHT,
+    ):
         self.X = np.asarray(X, dtype=np.float32)
         self.y = np.asarray(y, dtype=np.float32)
         self.init_params = np.asarray(init_params, dtype=np.float32)
@@ -348,6 +492,8 @@ class OptimWorker:
         self.lr = float(lr)       #0.03
         self.reg = float(reg)     #e-6
         self.n_starts = int(n_starts)  #5
+        self.split_mode = str(split_mode)
+        self.slope_order_weight = float(slope_order_weight)
         self.weights = None
 
     @staticmethod
@@ -377,24 +523,42 @@ class OptimWorker:
 
     def _loss(self, model, X, Y, reg_value):
         ch_out = model(X)
-        pred = ch_out.sum(dim=1, keepdim=True)   #B*192
+        pred = ch_out.sum(dim=1)
+        target = Y.squeeze(1)
 
-        force_weight = 1.0 / (Y.squeeze(1) + 1.0)
-        mse = torch.mean((pred - Y) ** 2 
-                         * force_weight 
-                         * self.weights
-                         )
+        force_weight = 1.0 / (target + 1.0)
+        mse = torch.mean(
+            (pred - target) ** 2
+            * force_weight
+            * self.weights
+        )
 
         neg_penalty = torch.mean(torch.relu(-ch_out))
 
-        _, _, _, _, _, k1, k2, k3 = model._constrained()
+        _, s1, s2, s3, s4, k1, k2, k3 = model._constrained()
         order_loss = 5.0 * (
             torch.relu(self.MIN_K_GAP - (k2 - k1))
             + torch.relu(self.MIN_K_GAP - (k3 - k2))
         ).mean()
 
-        loss = mse + 2.0 * neg_penalty + order_loss + model.reg_loss(reg_value)
-        return loss, mse, order_loss
+        # ADC(F) 饱和要求 dADC/dF 随力递减，即反向标定 dF/dADC
+        # 的斜率不递减：s1 <= s2 <= s3 <= s4。这里使用相对软约束。
+        eps = 1e-8
+        slope_violation = (
+            torch.relu((s1 - s2) / (s1 + s2 + eps))
+            + torch.relu((s2 - s3) / (s2 + s3 + eps))
+            + torch.relu((s3 - s4) / (s3 + s4 + eps))
+        ).mean()
+        slope_order_loss = self.slope_order_weight * slope_violation
+
+        loss = (
+            mse
+            + 2.0 * neg_penalty
+            + order_loss
+            + slope_order_loss
+            + model.reg_loss(reg_value)
+        )
+        return loss, mse, order_loss, slope_order_loss
 
     def _train_one(self, X, Y, X_val, Y_val, init_params, start_idx):
         model = LearnableHingeModel(init_params).to(DEVICE)
@@ -453,7 +617,9 @@ class OptimWorker:
                 )
                 reg_value = self.reg * decay
 
-            loss, mse, order_loss = self._loss(model, X, Y, reg_value)
+            loss, mse, order_loss, slope_order_loss = self._loss(
+                model, X, Y, reg_value
+            )
             loss.backward()
 
             torch.nn.utils.clip_grad_norm_(trainable, max_norm=1.0)
@@ -464,7 +630,9 @@ class OptimWorker:
                 model.eval()
                 with torch.no_grad():
                     val_pred = model(X_val).sum(dim=1)
-                    val_loss = torch.mean((val_pred - Y_val) ** 2).item()
+                    val_loss = torch.mean(
+                        (val_pred - Y_val.squeeze(1)) ** 2
+                    ).item()
 
                 if val_loss < best_val_loss:
                     best_val_loss = val_loss
@@ -482,6 +650,7 @@ class OptimWorker:
                     f"epoch={epoch:5d}/{self.epochs} | "
                     f"loss={loss.item():.8e} | "
                     f"mse={mse.item():.8e} | "
+                    f"slope_order={slope_order_loss.item():.8e} | "
                     f"val_mse={val_loss:.8e} | "
                     f"best={best_val_loss:.8e} | "
                     f"lr={lr_now:.3e} {improved}"
@@ -511,7 +680,7 @@ class OptimWorker:
 
             def closure():
                 lbfgs.zero_grad()
-                loss, _, _ = self._loss(model, X, Y, self.reg)
+                loss, _, _, _ = self._loss(model, X, Y, self.reg)
                 loss.backward()
                 return loss
 
@@ -520,7 +689,9 @@ class OptimWorker:
             model.eval()
             with torch.no_grad():
                 val_pred = model(X_val).sum(dim=1)
-                val_loss = torch.mean((val_pred - Y_val) ** 2).item()
+                val_loss = torch.mean(
+                    (val_pred - Y_val.squeeze(1)) ** 2
+                ).item()
 
             print(f"[起点 {start_idx + 1}] LBFGS验证损失={val_loss:.8e}")
 
@@ -548,11 +719,13 @@ class OptimWorker:
     def run(self):
         rng = np.random.default_rng(RANDOM_SEED)
 
-        # 固定随机种子划分训练集和验证集
-        indices = rng.permutation(len(self.y))
-        n_val = max(2, int(self.VAL_RATIO * len(self.y)))
-        val_idx = indices[:n_val]
-        train_idx = indices[n_val:]
+        # 默认按完整加载片段划分，避免相邻采样点跨训练/验证集泄漏。
+        train_idx, val_idx, split_info = split_train_validation(
+            self.y,
+            self.VAL_RATIO,
+            rng,
+            self.split_mode,
+        )
 
         X_train = self.X[train_idx]
         y_train = self.y[train_idx]
@@ -564,6 +737,13 @@ class OptimWorker:
         print("=" * 72)
         print(f"训练集：{len(train_idx)} 条")
         print(f"验证集：{len(val_idx)} 条")
+        if split_info["mode"] == "group":
+            print(
+                f"分组划分：{split_info['n_groups']} 个连续加载片段，"
+                f"其中 {split_info['n_val_groups']} 个完整片段用于验证"
+            )
+        else:
+            print("分组划分：随机逐样本划分")
         print(f"设备：{DEVICE}")
 
         X_t = torch.tensor(X_train, dtype=torch.float32, device=DEVICE)
@@ -578,7 +758,7 @@ class OptimWorker:
         w_y = w_y * len(w_y) / w_y.sum()
         self.weights = torch.tensor(
             w_y, dtype=torch.float32, device=DEVICE
-        ).unsqueeze(1)
+        )
 
         print(f"训练集力值分布：min={y_train.min():.6f}, max={y_train.max():.6f}")
         print(f"50-bin中空bin数量：{int((hist_y == 0).sum())}")
@@ -678,6 +858,8 @@ def save_results(result, output_dir):
     }).to_csv(pred_path, index=False, encoding="utf-8-sig")
 
     gaps = np.diff(params[:, 5:8], axis=1)
+    slope_diffs = np.diff(params[:, 1:5], axis=1)
+    slope_violations = np.maximum(-slope_diffs, 0.0)
 
     metrics = {
         "best_start": int(result["start_idx"] + 1),
@@ -691,6 +873,10 @@ def save_results(result, output_dir):
         "min_k_gap": float(gaps.min()),
         "slope_min": float(params[:, 1:5].min()),
         "slope_max": float(params[:, 1:5].max()),
+        "slope_order_violation_count": int(
+            np.count_nonzero(slope_violations > 1e-6)
+        ),
+        "max_slope_order_violation": float(slope_violations.max()),
     }
 
     metrics_path = os.path.join(output_dir, "optimization_metrics.txt")
@@ -722,13 +908,33 @@ def main():
     parser.add_argument("--lr", type=float, default=LEARNING_RATE)
     parser.add_argument("--reg", type=float, default=REGULARIZATION)
     parser.add_argument("--starts", type=int, default=N_STARTS)
+    parser.add_argument(
+        "--split-mode",
+        choices=("group", "random"),
+        default=SPLIT_MODE,
+        help="group按完整加载片段分层划分，random保留逐样本随机划分",
+    )
+    parser.add_argument(
+        "--slope-order-weight",
+        type=float,
+        default=SLOPE_ORDER_WEIGHT,
+        help="ADC饱和斜率顺序软约束权重，设为0可关闭",
+    )
     parser.add_argument("--q7", type=str, default=Q7_CSV_PATH)
     parser.add_argument("--data", type=str, default=TRAINING_CSV_PATH)
     parser.add_argument("--out", type=str, default=OUTPUT_DIR)
     args = parser.parse_args()
 
-    if args.epochs <= 0 or args.lr <= 0 or args.reg < 0 or args.starts <= 0:
-        raise ValueError("epochs、lr、starts必须大于0，reg不能小于0。")
+    if (
+        args.epochs <= 0
+        or args.lr <= 0
+        or args.reg < 0
+        or args.starts <= 0
+        or args.slope_order_weight < 0
+    ):
+        raise ValueError(
+            "epochs、lr、starts必须大于0，reg和slope-order-weight不能小于0。"
+        )
 
     torch.manual_seed(RANDOM_SEED)
     np.random.seed(RANDOM_SEED)
@@ -742,6 +948,8 @@ def main():
     print(f"学习率：    {args.lr}")
     print(f"正则系数：  {args.reg}")
     print(f"多起点数：  {args.starts}")
+    print(f"数据划分：  {args.split_mode}")
+    print(f"斜率饱和约束权重：{args.slope_order_weight}")
     print(f"运行设备：  {DEVICE}")
     print(f"输出目录：  {args.out}")
 
@@ -763,7 +971,9 @@ def main():
         epochs=args.epochs,
         lr=args.lr,
         reg=args.reg,
-        n_starts=args.starts
+        n_starts=args.starts,
+        split_mode=args.split_mode,
+        slope_order_weight=args.slope_order_weight,
     )
 
     result = worker.run()
