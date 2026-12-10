@@ -1,38 +1,39 @@
-
-function result = D_Q7_to_initial_params_192x16(q7Path, outputPath)
-
-%D_Q7_TO_INITIAL_PARAMS_192X16
-% 读取 Q7.csv 的4段hinge参数，无损展开为8段，并写出：
-%   initial_params_192x16.csv
+function result = Q7_to_initial_params_192(q7Path, outputPath)
+%Q7_TO_INITIAL_PARAMS_192
+% Q7.csv -> 任意分段数hinge初始参数矩阵。
 %
-% 输出列：
-%   [b, s1...s8, k1...k7]
-%
-% 用法：
-%   D_Q7_to_initial_params_192x16
-%   D_Q7_to_initial_params_192x16(q7Path, outputPath)
+% 全局变量 HINGE_NUM_SEGMENTS 决定输出分段数。
+% 输出列格式：
+%   [b, s1...sS, k1...k(S-1)]
+clc;clear;close all;
+
+global HINGE_NUM_SEGMENTS
+HINGE_NUM_SEGMENTS = 10;   % 修改此处即可固定新的分段数，要求 >= 4
 
 if nargin < 1 || isempty(q7Path)
     q7Path = fullfile(fileparts(mfilename('fullpath')), 'Q7.csv');
 end
-if nargin < 2 || isempty(outputPath)
-    outputDir = fullfile( ...
-        fileparts(mfilename('fullpath')), 'D_First_model_debug');
-    outputPath = fullfile(outputDir, 'initial_params_192x16.csv');
-else
-    outputDir = fileparts(outputPath);
+
+numSegments = HINGE_NUM_SEGMENTS;
+if numSegments < 4 || numSegments ~= fix(numSegments)
+    error('HINGE_NUM_SEGMENTS必须是>=4的整数。');
 end
 
-if ~isfile(q7Path)
-    error('找不到Q7.csv：%s', q7Path);
+if nargin < 2 || isempty(outputPath)
+    outputPath = fullfile( ...
+        fileparts(mfilename('fullpath')), ...
+        sprintf('initial_params_192x%d.csv', 2 * numSegments));
 end
+outputDir = fileparts(outputPath);
 if ~isempty(outputDir) && ~exist(outputDir, 'dir')
     mkdir(outputDir);
+end
+if ~isfile(q7Path)
+    error('找不到Q7.csv：%s', q7Path);
 end
 
 numChannels = 192;
 adcMax = 4095;
-
 raw = read_numeric_csv(q7Path, 1);
 if size(raw, 1) ~= numChannels
     error('Q7.csv应有192行数据，实际为%d行。', size(raw, 1));
@@ -44,7 +45,6 @@ end
 params4 = zeros(numChannels, 8);
 for ch = 1:numChannels
     row = raw(ch, :);
-
     s1 = row(7);
     s2 = row(10);
     s3 = row(13);
@@ -53,8 +53,6 @@ for ch = 1:numChannels
     k1 = inverse_knot(row(8), row(11), s1, s2);
     k2 = inverse_knot(row(11), row(14), s2, s3);
     k3 = inverse_knot(row(14), row(17), s3, s4);
-
-    % Q7第2/3/4列存在正值时优先使用直接拐点。
     kCsv = row(2:4);
     if any(kCsv > 0)
         k1 = kCsv(1);
@@ -73,38 +71,43 @@ if any(~isfinite(params4(:)))
     error('Q7转换后的4段参数中存在NaN/Inf。');
 end
 if any(diff(params4(:, 6:8), 1, 2) <= 0, 'all')
-    error('Q7的k1、k2、k3必须严格递增，当前数据无法无损展开为8段。');
+    error('Q7的k1、k2、k3必须严格递增。');
 end
 
-params8 = expand_4seg_to_8seg(params4, adcMax);
-if any(diff(params8(:, 10:16), 1, 2) <= 0, 'all')
-    error('8段展开后出现了非递增拐点。');
+paramsTarget = expand_4seg(params4, numSegments, adcMax);
+if any(diff(paramsTarget(:, (2 + numSegments):end), 1, 2) <= 0, 'all')
+    error('展开后出现了非递增拐点。');
 end
 
-verifyError = verify_expansion(params4, params8, adcMax);
+verifyError = verify_expansion( ...
+    params4, paramsTarget, 4, numSegments, adcMax);
 if verifyError > 1e-8
-    error('4段到8段展开验证失败，最大误差为%.12g N。', verifyError);
+    error('4->%d段展开验证失败，最大误差%.12g N。', ...
+        numSegments, verifyError);
 end
 
-paramColumns = [ ...
+columns = [ ...
     {'b'}, ...
-    arrayfun(@(i) sprintf('s%d', i), 1:8, 'UniformOutput', false), ...
-    arrayfun(@(i) sprintf('k%d', i), 1:7, 'UniformOutput', false) ...
+    arrayfun(@(i) sprintf('s%d', i), 1:numSegments, ...
+        'UniformOutput', false), ...
+    arrayfun(@(i) sprintf('k%d', i), 1:(numSegments - 1), ...
+        'UniformOutput', false) ...
 ];
-paramTable = array2table(params8, 'VariableNames', paramColumns);
-writetable(paramTable, outputPath, 'Encoding', 'UTF-8');
+writetable(array2table(paramsTarget, 'VariableNames', columns), ...
+    outputPath, 'Encoding', 'UTF-8');
 
-fprintf('Q7文件：%s\n', q7Path);
-fprintf('初始8段参数：%s\n', outputPath);
-fprintf('参数形状：%d x %d\n', size(params8, 1), size(params8, 2));
-fprintf('4->8段验证最大误差：%.12g N\n', verifyError);
-fprintf('最小拐点间距：%.6f ADC\n', min(diff(params8(:, 10:16), 1, 2), [], 'all'));
+fprintf('分段数：%d\n', numSegments);
+fprintf('初始参数：%s\n', outputPath);
+fprintf('参数形状：%d x %d\n', ...
+    size(paramsTarget, 1), size(paramsTarget, 2));
+fprintf('展开验证最大误差：%.12g N\n', verifyError);
 
 result = struct();
+result.numSegments = numSegments;
 result.q7Path = q7Path;
 result.outputPath = outputPath;
 result.params4 = params4;
-result.params8 = params8;
+result.params = paramsTarget;
 result.verifyError = verifyError;
 end
 
@@ -114,8 +117,7 @@ try
     data = readmatrix(path, 'NumHeaderLines', numHeaderLines);
 catch firstError
     try
-        tableData = readtable(path, ...
-            'VariableNamingRule', 'preserve');
+        tableData = readtable(path, 'VariableNamingRule', 'preserve');
         data = table2array(tableData);
     catch secondError
         error('CSV读取失败：%s\n%s\n%s', ...
@@ -143,10 +145,10 @@ end
 end
 
 
-function params8 = expand_4seg_to_8seg(params4, adcMax)
+function output = expand_4seg(params4, numSegments, adcMax)
 numChannels = size(params4, 1);
-params8 = zeros(numChannels, 16);
-params8(:, 1) = params4(:, 1);
+output = zeros(numChannels, 2 * numSegments);
+output(:, 1) = params4(:, 1);
 
 for ch = 1:numChannels
     edges = [ ...
@@ -157,17 +159,15 @@ for ch = 1:numChannels
         adcMax ...
     ];
 
-    % 将4个新增拐点依次放入当前最长的原分段，避免在狭窄区域
-    % 生成无意义的小间隔，同时保持原函数完全不变。
     subdivisions = ones(1, 4);
-    for extra = 1:4
+    for extra = 1:(numSegments - 4)
         currentLengths = diff(edges) ./ subdivisions;
         [~, index] = max(currentLengths);
         subdivisions(index) = subdivisions(index) + 1;
     end
 
-    slopes = zeros(1, 8);
-    knots = zeros(1, 7);
+    slopes = zeros(1, numSegments);
+    knots = zeros(1, numSegments - 1);
     slopeIndex = 1;
     knotIndex = 1;
 
@@ -176,7 +176,6 @@ for ch = 1:numChannels
         for sub = 1:count
             slopes(slopeIndex) = params4(ch, segment + 1);
             slopeIndex = slopeIndex + 1;
-
             if sub < count
                 low = edges(segment);
                 high = edges(segment + 1);
@@ -185,25 +184,25 @@ for ch = 1:numChannels
                 knotIndex = knotIndex + 1;
             end
         end
-
         if segment < 4
             knots(knotIndex) = edges(segment + 1);
             knotIndex = knotIndex + 1;
         end
     end
 
-    params8(ch, 2:9) = slopes;
-    params8(ch, 10:16) = knots;
+    output(ch, 2:(1 + numSegments)) = slopes;
+    output(ch, (2 + numSegments):end) = knots;
 end
 end
 
 
-function maxError = verify_expansion(params4, params8, adcMax)
-grid = linspace(0.0, adcMax, 257);
-x = repmat(grid(:), 1, size(params4, 1));
-pred4 = hinge_eval(x, params4, 4);
-pred8 = hinge_eval(x, params8, 8);
-maxError = max(abs(pred4(:) - pred8(:)));
+function maxError = verify_expansion( ...
+    paramsA, paramsB, segmentsA, segmentsB, adcMax)
+grid = linspace(0.0, adcMax, 513);
+x = repmat(grid(:), 1, size(paramsA, 1));
+predA = hinge_eval(x, paramsA, segmentsA);
+predB = hinge_eval(x, paramsB, segmentsB);
+maxError = max(abs(predA(:) - predB(:)));
 end
 
 
