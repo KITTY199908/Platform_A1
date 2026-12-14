@@ -1,10 +1,28 @@
 """通用分段 hinge 参数优化引擎。
 
-输入参数矩阵格式：
+模型（每个 ADC 通道独立一套参数，192 个通道共享同一套训练流程）：
+    xp    = relu(x)                                # 输入 ADC 先取正
+    y_raw = s1*xp + Σ_{i=2..S} (s_i - s_{i-1}) * relu(xp - k_{i-1})
+    y     = max(y_raw, 0)                          # 每通道力值
+    force = Σ_{channel=1..192} y_channel           # 预测总力值（N）
+
+输入参数矩阵格式（每行一个通道，列顺序固定）：
     [b, s1...sS, k1...k(S-1)]
+    b    : 截距，本引擎强制为 0（不参与训练，见 load_initial_params）
+    s_i  : 第 i 段斜率（必须 > 0，经 softplus 保证）
+    k_i  : 第 i 个拐点（ADC 值，0~4095，经 sigmoid 保证，严格递增）
 
 参数文件列数决定分段数：
-    columns = 2 * S
+    columns = 2 * S        # 例如 20 列 -> S=10 段（initial_params_192x20.csv）
+
+整体流程：
+    load_initial_params() → load_training_data() → split_train_validation()
+    → 多起点 VariableSegmentHinge 训练（AdamW + LBFGS）
+    → save_and_report() 写出参数/预测/检查点/指标
+
+输出目录固定写 4 个文件（见 save_and_report）：
+    optimized_params_192x{2S}.csv、training_predictions.csv、
+    model_checkpoint.pt、metrics.json
 """
 
 import argparse
@@ -21,28 +39,34 @@ import torch.optim as optim
 from torch.optim.lr_scheduler import ReduceLROnPlateau
 
 
-NUM_CHANNELS = 192
-ADC_MAX_VALUE = 4095.0
-EPOCHS = 5000
-LEARNING_RATE = 0.03
-REGULARIZATION = 1e-6
-N_STARTS = 10
-WARMUP_RATIO = 0.1
-FREEZE_K_RATIO = 0.3
-EVAL_EVERY = 100
-LBFGS_STEPS = 60
-VAL_RATIO = 0.2
-PATIENCE = 10
-MIN_K_GAP = 25
-RANDOM_SEED = 42
-GROUP_LOW_FORCE_THRESHOLD = 0.15
-GROUP_MIN_REST_SAMPLES = 3
+# ============================================================================
+# 全局常量：训练超参 + 数据/模型约束（改这里即可全局生效）
+# ============================================================================
+NUM_CHANNELS = 192            # 传感器通道数 = 12 行 × 16 列，参数矩阵固定 192 行
+ADC_MAX_VALUE = 4095.0        # ADC 满量程；拐点 sigmoid 上限与裁剪范围
+EPOCHS = 5000                 # 每个起点的最大迭代轮数
+LEARNING_RATE = 0.03          # AdamW 基础学习率（warmup 从 0 线性升到这里）
+REGULARIZATION = 1e-6         # 参数向初始值回拉的 L2 权重（训练 30% 后逐步衰减到 0.1×）
+N_STARTS = 10                 # 多起点次数，取验证集 loss 最小的起点
+WARMUP_RATIO = 0.1            # 前 10% epoch 做学习率 warmup
+FREEZE_K_RATIO = 0.3          # 前 30% epoch 冻结拐点，只先学斜率
+EVAL_EVERY = 100              # 每 100 个 epoch 在验证集上评估一次
+LBFGS_STEPS = 60              # AdamW 收敛后 LBFGS 精调的最大迭代步数
+VAL_RATIO = 0.2               # 验证集占比 20%
+PATIENCE = 10                 # 连续 10 次评估无提升则早停（评估间隔 100 epoch）
+MIN_K_GAP = 25                # 相邻拐点最小间隔（ADC），软约束 + 多起点扰动时强制
+RANDOM_SEED = 42              # 全局随机种子，保证划分/初始化可复现
+GROUP_LOW_FORCE_THRESHOLD = 0.15   # 力值 ≤0.15 N 视为“空载”，用它切分加载片段
+GROUP_MIN_REST_SAMPLES = 3         # 空载段至少连续 3 个样本才作为片段分隔
+# 有 CUDA 就用 GPU；注意 GPU 训练结果与 CPU 可能有极小的浮点差异
 DEVICE = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
 # ============================================================================
 # 手动配置：修改分段数后，只需修改 DEFAULT_INITIAL_PARAMS_CSV
 # 例如 8段 -> initial_params_192x16.csv
 #      10段 -> initial_params_192x20.csv
+# 列数 = 2×分段数；文件行列含义见文件头 docstring。
+# 命令行 --init-params / --data / --out 可临时覆盖这两个默认值。
 # ============================================================================
 DEFAULT_INITIAL_PARAMS_CSV = (
     r"C:\Users\MSI-1\Desktop\Tac_calib_V1\step_1\initial_params_192x20.csv"
@@ -51,8 +75,12 @@ DEFAULT_TRAINING_DATA_CSV = (
     r"C:\Users\MSI-1\Desktop\Tac_calib_V1\step_1\training_data.csv"
 )
 
-# 数据读取
+# 数据读取：参数矩阵与训练 CSV 的读取/校验
 def parameter_columns(num_segments):
+    """返回参数矩阵的列名，顺序与模型完全一致：[b, s1..sS, k1..k(S-1)]。
+
+    例：num_segments=10 → ["b", "s1".."s10", "k1".."k9"] 共 20 列。
+    """
     return (
         ["b"]
         + [f"s{i}" for i in range(1, num_segments + 1)]
@@ -61,6 +89,11 @@ def parameter_columns(num_segments):
 
 
 def read_csv_auto_encoding(path, **kwargs):
+    """按 utf-8-sig → gbk → utf-8 依次尝试读取 CSV。
+
+    现场数据常见是 Excel 导出的 GBK/BOM 混合编码，这样能避免手动转码。
+    全部失败时把每种编码的错误信息拼起来抛出，方便定位。
+    """
     errors = []
     for encoding in ("utf-8-sig", "gbk", "utf-8"):
         try:
@@ -73,12 +106,20 @@ def read_csv_auto_encoding(path, **kwargs):
 
 
 def load_initial_params(path):
+    """读取并校验初始参数矩阵，返回 (params[192, 2S], num_segments)。
+
+    校验规则（对应下一阶段可继续优化的前提）：
+      * 必须 192 行；列数必须是偶数且 = 2×分段数；
+      * 无 NaN/Inf；斜率全部 > 0；拐点严格递增；
+      * 截距列 b 强制归零（模型里 b 不参与训练）。
+    """
     if not os.path.isfile(path):
         raise FileNotFoundError(
             f"找不到初始参数矩阵：{path}\n"
             "请先运行 Q7_to_initial_params_192.m。"
         )
     df = read_csv_auto_encoding(path)
+    # errors="coerce" 让空字符串/异常值变 NaN，随后统一由 isfinite 检查拦下
     params = df.apply(
         pd.to_numeric, errors="coerce"
     ).to_numpy(dtype=np.float32).copy()
@@ -96,21 +137,31 @@ def load_initial_params(path):
         raise ValueError("参数矩阵中存在 NaN/Inf。")
 
     num_segments = params.shape[1] // 2
+    # 第 1..S 列是斜率 s_i，必须严格大于 0
     if np.any(params[:, 1:1 + num_segments] <= 0):
         raise ValueError("所有分段斜率必须大于0。")
+    # 第 S+1..2S-1 列是拐点 k_i，必须严格递增（否则 hinge 分段顺序错乱）
     if np.any(np.diff(params[:, 1 + num_segments:], axis=1) <= 0):
         raise ValueError("所有拐点必须严格递增。")
 
-    params[:, 0] = 0.0
+    params[:, 0] = 0.0      # 截距 b 固定为 0
     return params.copy(), num_segments
 
 
 def load_training_data(path):
+    """读取训练 CSV，返回 (X[有效样本,192], y[有效样本], source_rows[有效样本])。
+
+    约定：第 1 列是力值标签 y(N)，紧跟的 192 列是 adc_000..adc_191。
+    多余列忽略；y 或任一 ADC 非有限值的行整行丢弃。
+    source_rows 是“该样本在 CSV 中的 1-based 行号（含表头）”，
+    方便把预测误差直接定位回 Excel 行（见 save_and_report 的 CSV行 输出）。
+    """
     if not os.path.isfile(path):
         raise FileNotFoundError(f"找不到训练数据：{path}")
     df = read_csv_auto_encoding(path)
     split_columns = [str(column).strip() for column in df.columns]
 
+    # 防止误把 training_predictions.csv 当训练数据喂进来
     if split_columns[:4] == ["split", "source_row", "true_force_N", "pred_force_N"]:
         raise ValueError(
             "输入文件看起来是预测结果，不是原始训练数据。"
@@ -128,7 +179,9 @@ def load_training_data(path):
     X = df.iloc[:, 1:1 + NUM_CHANNELS].apply(
         pd.to_numeric, errors="coerce"
     ).to_numpy(dtype=np.float32)
+    # 一行里只要 y 或任一通道是 NaN/Inf，就丢弃该行
     valid_mask = np.isfinite(y) & np.all(np.isfinite(X), axis=1)
+    # +2：pandas 0-based 行号 → CSV 1-based 行号，再 +1 跳过表头
     source_rows = np.flatnonzero(valid_mask) + 2
 
     X = X[valid_mask]
@@ -144,12 +197,21 @@ def load_training_data(path):
 
 # 加载片段划分
 def build_loading_groups(y):
+    """按“空载间隔”把采集序列切分成一次次独立的加载过程（组）。
+
+    规则：y ≤ GROUP_LOW_FORCE_THRESHOLD(0.15 N) 的连续段视为空载；
+    只有连续空载样本数 ≥ GROUP_MIN_REST_SAMPLES(3) 时才作为组分隔，
+    过短的空载（抖动）不断开，避免把一次加载切成碎片。
+    返回：np.int64 索引数组的列表，每组是一次加载过程的样本下标。
+    """
     y = np.asarray(y, dtype=np.float32).reshape(-1)
     low_force = y <= GROUP_LOW_FORCE_THRESHOLD
+    # diff 后：+1 = 空载开始，-1 = 空载结束；首尾补 False 便于提取边界
     transitions = np.diff(np.r_[False, low_force, False].astype(np.int8))
     starts = np.flatnonzero(transitions == 1)
     ends = np.flatnonzero(transitions == -1)
 
+    # 以“合格空载段的起点”作为组的分割点，首尾各补 0 和 n
     boundaries = [0]
     boundaries.extend(
         int(start)
@@ -167,6 +229,16 @@ def build_loading_groups(y):
 
 
 def split_train_validation(y, val_ratio, rng, split_mode):
+    """划分训练/验证集，返回 (train_idx, val_idx, split_info)。
+
+    split_mode="random"：全样本打乱后取 20% 做验证集，简单但同一次
+        加载过程的相邻帧可能同时出现在训练和验证中，指标偏乐观。
+    split_mode="group" ：先 build_loading_groups() 得到整组加载过程，
+        再以整组为单位选验证集（默认约 20% 的组）。同时按力值
+        [<1, 1~5, 5~15, ≥15 N] 四个区间做分层，随机尝试若干次，
+        选择“各区间样本比例最接近总体 + 验证集大小接近 20%”的一组，
+        避免验证集只覆盖小载荷段。至少需要 2 个加载组。
+    """
     y = np.asarray(y, dtype=np.float32).reshape(-1)
     n_samples = len(y)
     if split_mode == "random":
@@ -179,6 +251,7 @@ def split_train_validation(y, val_ratio, rng, split_mode):
     if len(groups) < 2:
         raise ValueError("只识别到1个连续加载片段，无法进行分组验证。")
 
+    # 力值分箱：digitize 返回 0..3，分别对应 [0,1)、[1,5)、[5,15)、[15,+inf)
     force_bins = np.digitize(y, [1.0, 5.0, 15.0])
     total_bin_counts = np.bincount(force_bins, minlength=4)
     group_bin_counts = np.zeros((len(groups), 4), dtype=np.int64)
@@ -188,14 +261,17 @@ def split_train_validation(y, val_ratio, rng, split_mode):
             force_bins[group], minlength=4
         )
 
+    # 目标：验证集各区间样本数 ≈ val_ratio × 总体各区间样本数
     target_bin_counts = float(val_ratio) * total_bin_counts
     target_size = float(val_ratio) * n_samples
+    # 验证集组数在目标附近 [-2, +3] 的窗口内搜索
     target_group_count = max(1, int(round(float(val_ratio) * len(groups))))
     min_groups = max(1, target_group_count - 2)
     max_groups = min(len(groups) - 1, target_group_count + 3)
 
     selection_seed = int(rng.integers(0, np.iinfo(np.uint32).max))
     selection_rng = np.random.default_rng(selection_seed)
+    # 组越多尝试次数越多，但限制在 300~1500 次，避免耗时
     trials = max(300, min(1500, 40 * len(groups)))
     best_score = float("inf")
     best_indices = None
@@ -207,6 +283,7 @@ def split_train_validation(y, val_ratio, rng, split_mode):
             )
             counts = group_bin_counts[candidate].sum(axis=0)
             size = group_sizes[candidate].sum()
+            # 评分 = 分箱比例误差 + 总量误差 + 2×稀有区间缺失惩罚
             bin_error = np.sum(
                 np.abs(counts - target_bin_counts)
                 / np.maximum(target_bin_counts, 1.0)
@@ -220,6 +297,7 @@ def split_train_validation(y, val_ratio, rng, split_mode):
                 best_score = score
                 best_indices = candidate
 
+    # 选中的组整体进验证集，其余进训练集
     selected = np.zeros(len(groups), dtype=bool)
     selected[best_indices] = True
     val_idx = np.sort(
@@ -235,6 +313,17 @@ def split_train_validation(y, val_ratio, rng, split_mode):
 
 # 分段 Hinge 模型
 class VariableSegmentHinge(nn.Module):
+    """可训练的分段线性 hinge 模型（192 通道各一套参数）。
+
+    参数存储方式（关键设计）：
+      * 直接优化 s_i、k_i 会被“斜率必须>0、拐点必须递增”卡死，
+        所以内部保存无约束变量 u，再经 softplus/sigmoid 变到有约束空间：
+            s_i = softplus(u_i) + 1e-6          # 恒正
+            k_i = ADC_MAX_VALUE * sigmoid(u_i)  # 0~4095
+      * b（params[0]）不训练，恒为 0。
+      * anchor 是初始参数（全部通道），用于 reg_loss 把参数拉回初值。
+    """
+
     def __init__(self, init_params, anchor_params=None):
         super().__init__()
         init = np.asarray(init_params, dtype=np.float32)
@@ -249,11 +338,13 @@ class VariableSegmentHinge(nn.Module):
         if anchor.shape != init.shape:
             raise ValueError("正则锚点与初始参数形状不一致。")
 
+        # 把有约束的初始参数反变换成无约束变量，作为可训练参数的初值
         unconstrained = np.empty(init.shape, dtype=np.float64)
         eps = 1e-6
         slope_end = 1 + self.num_segments
         for i in range(1, slope_end):
             value = np.clip(init[:, i], eps, None)
+            # softplus 的反函数：u = x + log(1 - exp(-x))，保证 softplus(u)=x
             unconstrained[:, i] = value + np.log(-np.expm1(-value))
         for i in range(slope_end, self.num_params):
             probability = np.clip(
@@ -261,23 +352,31 @@ class VariableSegmentHinge(nn.Module):
                 eps,
                 1.0 - eps,
             )
+            # sigmoid 的反函数（logit）：u = log(p/(1-p))
             unconstrained[:, i] = np.log(
                 probability / (1.0 - probability)
             )
         unconstrained[:, 0] = 0.0
 
+        # anchor 作为 buffer 随模型移动设备，但不参与梯度
         self.register_buffer(
             "anchor", torch.tensor(anchor, dtype=torch.float32)
         )
+        # 每个参数列一个独立 Parameter，便于分阶段冻结拐点
         self.params = nn.ParameterList([
             nn.Parameter(
                 torch.tensor(unconstrained[:, i], dtype=torch.float32)
             )
             for i in range(self.num_params)
         ])
-        self.params[0].requires_grad = False
+        self.params[0].requires_grad = False    # 截距 b 固定为 0
 
     def constrained(self):
+        """把无约束参数变换到实际物理空间，返回 (slopes, knots) 两个列表。
+
+        slopes[i] : 第 i+1 段斜率（softplus 后恒正）
+        knots[i]  : 第 i+1 个拐点 ADC 值（sigmoid 后在 0~4095）
+        """
         slope_end = 1 + self.num_segments
         slopes = [
             torch.nn.functional.softplus(self.params[i]) + 1e-6
@@ -290,6 +389,11 @@ class VariableSegmentHinge(nn.Module):
         return slopes, knots
 
     def forward(self, x):
+        """输入 (N,192) ADC，输出 (N,192) 每通道力值（已 clamp≥0）。
+
+        分段线性等价写法：总斜率在第 i 段 = s_i，在拐点 k_i 处增加
+        (s_{i+1} - s_i) 的斜率增量。
+        """
         slopes, knots = self.constrained()
         slopes = [value.unsqueeze(0) for value in slopes]
         knots = [value.unsqueeze(0) for value in knots]
@@ -302,6 +406,7 @@ class VariableSegmentHinge(nn.Module):
         return torch.clamp(raw, min=0.0)
 
     def get_params(self):
+        """导出当前有约束参数矩阵 (192, 2S)，numpy 格式，b 列为 0。"""
         with torch.no_grad():
             slopes, knots = self.constrained()
             zeros = torch.zeros_like(slopes[0])
@@ -310,6 +415,10 @@ class VariableSegmentHinge(nn.Module):
             ).cpu().numpy()
 
     def reg_loss(self, weight):
+        """参数正则：slopes/knots 与初始 anchor 的逐列 MSE 之和 × weight。
+
+        目的是防止训练把参数推得太远离初始标定值（过拟合小批量数据）。
+        """
         slopes, knots = self.constrained()
         current = torch.stack([*slopes, *knots], dim=1)
         target = self.anchor[:, 1:]
@@ -320,6 +429,12 @@ class VariableSegmentHinge(nn.Module):
 
 # 损失函数
 class GenericOptimizer:
+    """一次完整优化任务的封装：划分数据 → 多起点训练 → 返回全局最优结果。
+
+    与具体阶段无关；B/C/D 阶段的差异通过构造参数传入（划分方式、MSE 形式、
+    拐点/斜率顺序惩罚权重），见各 *_model.py 入口。
+    """
+
     def __init__(
         self,
         X,
@@ -348,17 +463,20 @@ class GenericOptimizer:
         self.mse_mode = mse_mode
         self.knot_order_weight = float(knot_order_weight)
         self.slope_order_weight = float(slope_order_weight)
-        self.weights = None
-        self.train_idx = None
-        self.val_idx = None
+        # 以下三项在 run() 里根据训练数据填充
+        self.weights = None      # 按力值直方图给样本加权，平衡各载荷段
+        self.train_idx = None    # 训练集下标
+        self.val_idx = None      # 验证集下标
 
     @staticmethod
     def evaluate_model(model, X, y, source_rows):
+        """对给定样本集评估模型，返回 R2/MAE/RMSE/MaxError 及逐样本明细。"""
         model.eval()
         with torch.no_grad():
             x_tensor = torch.as_tensor(
                 X, dtype=torch.float32, device=DEVICE
             )
+            # 192 通道输出求和 = 该样本的总力值预测
             pred = model(x_tensor).sum(dim=1).cpu().numpy()
         y_true = np.asarray(y, dtype=np.float64)
         residual = pred - y_true
@@ -377,6 +495,11 @@ class GenericOptimizer:
         }
 
     def _loss(self, model, X, Y, reg_value):
+        """总损失 = 加权 MSE + 拐点顺序惩罚 + 斜率顺序惩罚 + 参数正则。
+
+        MSE 权重：1/(y+1) 降低大载荷的绝对误差影响，再乘样本直方图权重。
+        mse_mode="legacy"/"pointwise" 数学等价，只是张量形状不同（历史代码）。
+        """
         ch_out = model(X)
         target = Y.squeeze(1)
         if self.mse_mode == "legacy":
@@ -397,6 +520,7 @@ class GenericOptimizer:
             )
 
         slopes, knots = model.constrained()
+        # 拐点顺序软约束：相邻拐点距离不足 MIN_K_GAP 时按差距惩罚
         knot_loss = torch.zeros((), device=DEVICE)
         if self.knot_order_weight > 0 and len(knots) > 1:
             knot_loss = self.knot_order_weight * sum(
@@ -404,6 +528,7 @@ class GenericOptimizer:
                 for i in range(len(knots) - 1)
             ).mean()
 
+        # 斜率顺序软约束：s_i < s_{i+1} 时按相对差值惩罚（鼓励刚度单调不减）
         slope_loss = torch.zeros((), device=DEVICE)
         if self.slope_order_weight > 0 and len(slopes) > 1:
             slope_loss = self.slope_order_weight * sum(
@@ -423,6 +548,16 @@ class GenericOptimizer:
         return loss, mse, knot_loss, slope_loss
 
     def _train_one(self, X, Y, X_val, Y_val, init_params, start_idx):
+        """单起点训练：AdamW 主训练 → 早停 → LBFGS 精调 → 返回最佳结果。
+
+        阶段划分（与上面常量对应）：
+          1. epoch < 10%：学习率 warmup，从 0 线性升到 lr；
+          2. epoch < 30%：冻结拐点，只学斜率；
+          3. epoch == 30%：解冻拐点，学习率降到 0.3×；
+          4. 之后每 100 epoch 评估验证集，连续 10 次不提升则早停；
+          5. 用历史最优权重做 LBFGS 精调（最多 60 步），再取最优。
+        返回 (best_params, best_val_loss, evaluation, best_state)。
+        """
         # 单起点训练
         model = VariableSegmentHinge(
             init_params,
@@ -433,13 +568,14 @@ class GenericOptimizer:
         scheduler = ReduceLROnPlateau(
             optimizer,
             mode="min",
-            factor=0.5,
+            factor=0.5,       # 触发时学习率减半
             patience=20,
             threshold=1e-4,
             min_lr=1e-6,
         )
 
-        freeze_until = int(FREEZE_K_RATIO * self.epochs)
+        # 前 FREEZE_K_RATIO(30%) 的 epoch 先冻结拐点
+        freeze_until = int(FREEZE_K_RATIO * self.epochs)    # 30% × 5000 = 1500
         for parameter in model.params[1 + self.num_segments:]:
             parameter.requires_grad = False
 
@@ -453,17 +589,20 @@ class GenericOptimizer:
         for epoch in range(self.epochs):
             model.train()
             if epoch < warmup_until:
+                # 线性 warmup，避免一开始大步长破坏初值
                 cur_lr = self.lr * (epoch + 1) / warmup_until
                 for group in optimizer.param_groups:
                     group["lr"] = cur_lr
 
             if epoch == freeze_until:
+                # 解冻拐点，同时降低学习率防止跳变
                 for parameter in model.params[1 + self.num_segments:]:
                     parameter.requires_grad = True
                 for group in optimizer.param_groups:
                     group["lr"] = self.lr * 0.3
 
             optimizer.zero_grad(set_to_none=True)
+            # 训练 30% 后让正则权重线性衰减到 0.1×，后期更依赖数据
             reg_value = self.reg
             if epoch / self.epochs > 0.3:
                 decay = 1.0 - 0.9 * min(
@@ -476,14 +615,16 @@ class GenericOptimizer:
                 model, X, Y, reg_value
             )
             loss.backward()
-            torch.nn.utils.clip_grad_norm_(trainable, max_norm=1.0)
+            torch.nn.utils.clip_grad_norm_(trainable, max_norm=1.0) #梯度裁剪
             optimizer.step()
-            scheduler.step(loss.item())
+            scheduler.step(loss.item()) # 训练loss
 
+            # 每 EVAL_EVERY(100) 个 epoch（以及最后一轮）评估一次验证集
             if epoch % EVAL_EVERY == 0 or epoch == self.epochs - 1:
                 model.eval()
                 with torch.no_grad():
                     val_pred = model(X_val).sum(dim=1)
+                    # 验证 loss 用纯 MSE，不乘样本权重，便于跨起点比较
                     val_loss = torch.mean(
                         (val_pred - Y_val.squeeze(1)) ** 2
                     ).item()
@@ -507,6 +648,7 @@ class GenericOptimizer:
                 if no_improve >= PATIENCE:
                     break
 
+        # 回到历史最优权重，再做 LBFGS 精调
         model.load_state_dict(best_state)
         try:
             lbfgs_params = [
@@ -521,6 +663,7 @@ class GenericOptimizer:
 
             def closure():
                 lbfgs.zero_grad()
+                # 精调阶段用原始正则（不衰减），loss 与主训练一致
                 loss, _, _, _ = self._loss(model, X, Y, self.reg)
                 loss.backward()
                 return loss
@@ -532,6 +675,7 @@ class GenericOptimizer:
                 val_loss = torch.mean(
                     (val_pred - Y_val.squeeze(1)) ** 2
                 ).item()
+            # 只有验证集确实变好才保留 LBFGS 结果，否则仍用 AdamW 最优
             if val_loss < best_val_loss:
                 best_val_loss = val_loss
                 best_params = model.get_params()
@@ -560,6 +704,7 @@ class GenericOptimizer:
         return best_params, best_val_loss, evaluation, best_state
 
     def run(self):
+        """执行完整流程：划分 → 样本加权 → N_STARTS 次训练 → 返回全局最优。"""
         # 多起点优化
         rng = np.random.default_rng(RANDOM_SEED)
         self.train_idx, self.val_idx, split_info = split_train_validation(
@@ -581,16 +726,17 @@ class GenericOptimizer:
         X_t = torch.tensor(X_train, dtype=torch.float32, device=DEVICE)
         Y_t = torch.tensor(
             y_train, dtype=torch.float32, device=DEVICE
-        ).unsqueeze(1)
+        ).unsqueeze(1)      # (N,1)，与 legacy 分支的 pred 形状匹配
         X_v = torch.tensor(X_val, dtype=torch.float32, device=DEVICE)
         Y_v = torch.tensor(
             y_val, dtype=torch.float32, device=DEVICE
         ).unsqueeze(1)
 
+        # 样本权重：按力值 50 个直方图区间，样本越少的区间权重越大（反频率）
         hist_y, bin_edges = np.histogram(y_train, bins=50)
         bin_idx = np.clip(np.digitize(y_train, bin_edges) - 1, 0, 49)
         weights = 1.0 / (hist_y[bin_idx] + 1.0)
-        weights = weights * len(weights) / weights.sum()
+        weights = weights * len(weights) / weights.sum()   # 归一化，均值=1
         self.weights = torch.tensor(
             weights, dtype=torch.float32, device=DEVICE
         )
@@ -604,6 +750,8 @@ class GenericOptimizer:
         for start_idx in range(self.n_starts):
             init = self.init_params.copy()
             if start_idx > 0:
+                # 后续起点在初始参数上做扰动，跳出局部最优：
+                # 拐点 ±300 ADC，斜率 ×[0.7, 1.3]
                 init[:, knot_start:knot_end] += rng.uniform(
                     -300.0,
                     300.0,
@@ -619,6 +767,7 @@ class GenericOptimizer:
                     0.0,
                     ADC_MAX_VALUE,
                 )
+                # 扰动后重新排序并强制 MIN_K_GAP，保证拐点严格递增
                 for channel in range(len(init)):
                     knots = np.sort(init[channel, knot_start:knot_end])
                     for i in range(1, len(knots)):
@@ -636,6 +785,7 @@ class GenericOptimizer:
                 init,
                 start_idx,
             )
+            # 以验证集 MSE 为唯一选优标准（越小越好）
             if global_best is None or val_loss < global_best["val_loss"]:
                 global_best = {
                     "params": params,
@@ -660,10 +810,20 @@ def save_and_report(
     output_dir,
     profile_name,
 ):
+    """把最优结果落盘并在终端打印误差汇总。
+
+    输出（均写入 output_dir）：
+      optimized_params_192x{2S}.csv : 可直接作为下一阶段初始参数
+      training_predictions.csv      : 逐样本 true/pred/error，split 标 train/validation
+      model_checkpoint.pt           : 含 profile、段数、初始/优化参数、state_dict
+      metrics.json                  : profile、段数、最佳起点、最佳验证 MSE
+    注意：写出前会修正 b=0、斜率下限 1e-6、拐点裁剪到 [0,4095]；
+    若某通道拐点失序（数值误差导致），排序后输出并告警。
+    """
     os.makedirs(output_dir, exist_ok=True)
     columns = parameter_columns(num_segments)
     params = np.asarray(result["params"], dtype=np.float32)
-    params[:, 0] = 0.0
+    params[:, 0] = 0.0      # 再次确保截距为 0
     slope_start = 1
     knot_start = 1 + num_segments
     params[:, slope_start:knot_start] = np.maximum(
@@ -673,6 +833,7 @@ def save_and_report(
         params[:, knot_start:], 0.0, ADC_MAX_VALUE
     )
 
+    # 修正浮点误差导致的拐点失序，保证输出文件能被 load_initial_params 再次读取
     invalid_knot_channels = 0
     for channel in range(len(params)):
         if np.any(np.diff(params[channel, knot_start:]) <= 0):
@@ -697,6 +858,7 @@ def save_and_report(
     all_eval = result["evaluation"]["all"]
     train_eval = result["evaluation"]["train"]
     val_eval = result["evaluation"]["validation"]
+    # 先全部标 train，再把验证集下标改成 validation
     split_column = np.full(len(all_eval["true_values"]), "train")
     split_column[result["val_idx"]] = "validation"
 
@@ -710,6 +872,7 @@ def save_and_report(
         "abs_error_N": all_eval["absolute_errors"],
     }).to_csv(pred_path, index=False, encoding="utf-8-sig")
 
+    # 检查点里同时存初始参数和优化后参数，便于任意环境复现/继续训练
     saved_model = VariableSegmentHinge(
         params,
         anchor_params=initial_params,
@@ -742,6 +905,7 @@ def save_and_report(
         }, file, ensure_ascii=False, indent=2)
 
     def print_summary(name, item):
+        """按“名称: R2 | MAE | RMSE | MaxError”格式打印一组指标。"""
         print(
             f"{name}: R2={item['R2']:.8f} | "
             f"MAE={item['MAE']:.8f} N | "
@@ -754,6 +918,7 @@ def save_and_report(
     print_summary("训练集", train_eval)
     print_summary("验证集", val_eval)
 
+    # 打印绝对误差最大的 10 个样本，CSV行 可直接在原始数据里定位
     top_count = min(10, len(all_eval["absolute_errors"]))
     top_indices = np.argsort(
         -all_eval["absolute_errors"], kind="stable"
@@ -784,6 +949,15 @@ def run_optimizer(
     knot_order_weight,
     slope_order_weight,
 ):
+    """B/C/D 入口统一的启动函数：解析命令行 → 读数据 → 训练 → 落盘。
+
+    阶段差异全部由调用方（B_model.py / C_model.py / D_model.py）传入：
+      default_split_mode : "random" 或 "group"
+      mse_mode           : "legacy" 或 "pointwise"（数学等价）
+      knot_order_weight  : 拐点顺序惩罚权重
+      slope_order_weight : 斜率单调惩罚权重
+    命令行可覆盖：--init-params/--data/--out/--epochs/--lr/--reg/--starts/--split-mode
+    """
     parser = argparse.ArgumentParser(description=description)
     parser.add_argument(
         "--init-params",
@@ -810,11 +984,13 @@ def run_optimizer(
     if args.epochs <= 0 or args.lr <= 0 or args.starts <= 0 or args.reg < 0:
         raise ValueError("epochs、lr、starts必须大于0，reg不能小于0。")
 
+    # 固定随机种子：数据划分与多起点扰动都可复现（CPU/GPU 浮点细节除外）
     torch.manual_seed(RANDOM_SEED)
     np.random.seed(RANDOM_SEED)
 
     init_params, num_segments = load_initial_params(args.init_params)
     X, y, source_rows = load_training_data(args.data)
+    # 训练数据的 ADC 通道数必须与参数矩阵行数（=传感器通道数）一致
     if X.shape[1] != init_params.shape[0]:
         raise ValueError(
             f"训练数据通道数{X.shape[1]}与参数行数"
