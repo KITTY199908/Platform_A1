@@ -23,6 +23,8 @@
 输出目录固定写 4 个文件（见 save_and_report）：
     optimized_params_192x{2S}.csv、training_predictions.csv、
     model_checkpoint.pt、metrics.json
+matplotlib 可用时额外生成 error_scatter.png（左：误差-真实值+中位数/P5~P95；
+右：预测值-真实值，y=x 为理想线）。
 """
 
 import argparse
@@ -69,7 +71,7 @@ DEVICE = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 # 命令行 --init-params / --data / --out 可临时覆盖这两个默认值。
 # ============================================================================
 DEFAULT_INITIAL_PARAMS_CSV = (
-    r"C:\Users\MSI-1\Desktop\Tac_calib_V1\step_1\initial_params_192x20.csv"
+    r"C:\Users\MSI-1\Desktop\Tac_calib_V1\step_1\initial_params_192x14.csv"
 )
 DEFAULT_TRAINING_DATA_CSV = (
     r"C:\Users\MSI-1\Desktop\Tac_calib_V1\step_1\training_data.csv"
@@ -746,7 +748,7 @@ class GenericOptimizer:
         slope_end = 1 + self.num_segments
         knot_start = slope_end
         knot_end = self.init_params.shape[1]
-
+        # 多起点
         for start_idx in range(self.n_starts):
             init = self.init_params.copy()
             if start_idx > 0:
@@ -803,6 +805,154 @@ class GenericOptimizer:
         return global_best
 
 
+def save_prediction_diagnostics(
+    true_values,
+    predictions,
+    signed_errors,
+    split_column,
+    output_dir,
+    profile_name,
+):
+    """保存双面板预测诊断图 error_scatter.png。
+
+    左图：误差 (pred - true) 随真实力值的变化，并叠加分箱中位数
+          与 P5~P95 分位带；正误差=预测偏大，负误差=预测偏小。
+          若存在明显“带状/椭圆”滞后结构，可在该图直接看出。
+    右图：预测值 vs 真实值散点，虚线 y=x 为理想线。
+
+    训练集/验证集用不同颜色区分；只在 matplotlib 可用时生成，
+    缺少 matplotlib 或绘图失败时仅打印警告，不影响其它产物。
+    """
+    try:
+        import matplotlib
+        matplotlib.use("Agg")       # 无界面环境也能出图
+        import matplotlib.pyplot as plt
+    except Exception as exc:  # noqa: BLE001 - 绘图失败不能影响主流程
+        print(f"[警告] 未生成误差散点图：matplotlib 不可用（{exc}）")
+        return None
+
+    true_values = np.asarray(true_values, dtype=float)
+    predictions = np.asarray(predictions, dtype=float)
+    errors = np.asarray(signed_errors, dtype=float)
+    # 与旧版预测 CSV 兼容：split 列里非 train 的都当作验证/测试集
+    valid_mask = np.asarray(split_column).astype(str) != "train"
+    train_mask = ~valid_mask
+
+    # Windows 自带中文字体，避免中文标题/坐标轴显示成方框
+    rc = {
+        "font.sans-serif": ["Microsoft YaHei", "SimHei", "DejaVu Sans"],
+        "axes.unicode_minus": False,
+    }
+    try:
+        with matplotlib.rc_context(rc):
+            figure, axes = plt.subplots(1, 2, figsize=(15, 6))
+
+            # ---------- 左图：误差 vs 真实力值 ----------
+            ax = axes[0]
+            ax.scatter(
+                true_values[train_mask], errors[train_mask],
+                s=6, alpha=0.45, color="tab:blue",
+                label=f"train (n={int(train_mask.sum())})",
+            )
+            # 验证集点稍微大一点，好区分
+            if valid_mask.any():
+                ax.scatter(
+                    true_values[valid_mask], errors[valid_mask],
+                    s=14, alpha=0.85, color="tab:orange",
+                    label=f"valid (n={int(valid_mask.sum())})",
+                )
+            ax.axhline(
+                0, color="black", lw=1.0, ls="--", label="zero error"
+            )
+
+            low = float(true_values.min())
+            high = float(true_values.max())
+            if high > low:
+                centers, med, p5, p95 = [], [], [], []
+                for lo, hi in zip(
+                    np.linspace(low, high, 25)[:-1],
+                    np.linspace(low, high, 25)[1:],
+                ):
+                    mask = (true_values >= lo) & (true_values < hi)
+                    if mask.sum() < 5:
+                        continue
+                    centers.append((lo + hi) / 2)
+                    med.append(np.median(errors[mask]))
+                    p5.append(np.percentile(errors[mask], 5))
+                    p95.append(np.percentile(errors[mask], 95))
+                if centers:
+                    ax.plot(centers, med, "r-", lw=1.8, label="median")
+                    ax.fill_between(
+                        centers, p5, p95,
+                        color="red", alpha=0.08, label="P5~P95",
+                    )
+
+            ax.set_xlabel("真实力值 (N)")
+            ax.set_ylabel("误差 = 预测 - 真实 (N)")
+            ax.set_title(
+                "误差 vs 真实力值\n"
+                "正=预测偏大, 负=预测偏小；滞后会成'带状/椭圆'"
+            )
+            ax.legend(loc="upper right", fontsize=9)
+            ax.grid(alpha=0.3)
+
+            # ---------- 右图：预测值 vs 真实值 ----------
+            ax = axes[1]
+            ax.scatter(
+                true_values[train_mask], predictions[train_mask],
+                s=6, alpha=0.45, color="tab:blue", label="train",
+            )
+            if valid_mask.any():
+                ax.scatter(
+                    true_values[valid_mask], predictions[valid_mask],
+                    s=14, alpha=0.85, color="tab:orange", label="valid",
+                )
+            limit = max(float(true_values.max()),
+                        float(predictions.max()), 1e-9) * 1.05
+            ax.plot(
+                [0, limit], [0, limit],
+                "k--", lw=1.0, label="y = x (perfect)",
+            )
+            ax.set_xlim(0, limit)
+            ax.set_ylim(0, limit)
+            ax.set_aspect("equal", adjustable="box")
+            ax.set_xlabel("真实力值 (N)")
+            ax.set_ylabel("预测力值 (N)")
+            ax.set_title(f"{profile_name} 预测值 vs 真实值")
+            ax.legend(loc="upper left", fontsize=9)
+            ax.grid(alpha=0.3)
+
+            figure.tight_layout()
+            path = os.path.join(output_dir, "error_scatter.png")
+            figure.savefig(path, dpi=150, bbox_inches="tight")
+            plt.close(figure)
+    except Exception as exc:  # noqa: BLE001 - 绘图失败不能影响主流程
+        print(f"[警告] 未生成误差散点图：{exc}")
+        return None
+    return path
+
+
+def print_error_segments(true_values, signed_errors):
+    """按真实力值区间打印分段误差统计（MAE/平均有符号误差/P95|e|）。"""
+    true_values = np.asarray(true_values, dtype=float)
+    errors = np.asarray(signed_errors, dtype=float)
+    print("\n=== 分段误差统计 ===")
+    segments = [(0.0, 0.5), (0.5, 1.0), (1.0, 5.0), (5.0, 15.0),
+                (15.0, np.inf)]
+    for lo, hi in segments:
+        mask = (true_values >= lo) & (true_values < hi)
+        if mask.sum() == 0:
+            continue
+        item = errors[mask]
+        print(
+            f"[{lo:>4}, {hi if np.isfinite(hi) else 'inf':>4}) N | "
+            f"n={int(mask.sum()):5d} | "
+            f"MAE={np.mean(np.abs(item)):7.4f} | "
+            f"mean_signed={np.mean(item):+7.4f} | "
+            f"P95|e|={np.percentile(np.abs(item), 95):7.4f}"
+        )
+
+
 def save_and_report(
     result,
     initial_params,
@@ -817,6 +967,7 @@ def save_and_report(
       training_predictions.csv      : 逐样本 true/pred/error，split 标 train/validation
       model_checkpoint.pt           : 含 profile、段数、初始/优化参数、state_dict
       metrics.json                  : profile、段数、最佳起点、最佳验证 MSE
+      error_scatter.png             : 双面板诊断图（误差-真实值 + 预测-真实值，matplotlib 可用时）
     注意：写出前会修正 b=0、斜率下限 1e-6、拐点裁剪到 [0,4095]；
     若某通道拐点失序（数值误差导致），排序后输出并告警。
     """
@@ -859,7 +1010,8 @@ def save_and_report(
     train_eval = result["evaluation"]["train"]
     val_eval = result["evaluation"]["validation"]
     # 先全部标 train，再把验证集下标改成 validation
-    split_column = np.full(len(all_eval["true_values"]), "train")
+    # dtype 用 object，避免 numpy 定长字符串把 "validation" 截成 "valid"
+    split_column = np.full(len(all_eval["true_values"]), "train", dtype=object)
     split_column[result["val_idx"]] = "validation"
 
     pred_path = os.path.join(output_dir, "training_predictions.csv")
@@ -871,6 +1023,16 @@ def save_and_report(
         "error_N": all_eval["signed_errors"],
         "abs_error_N": all_eval["absolute_errors"],
     }).to_csv(pred_path, index=False, encoding="utf-8-sig")
+
+    # 双面板诊断图：左=误差随真实值分布（含中位数/P5~P95），右=pred vs true
+    scatter_path = save_prediction_diagnostics(
+        all_eval["true_values"],
+        all_eval["predictions"],
+        all_eval["signed_errors"],
+        split_column,
+        output_dir,
+        profile_name,
+    )
 
     # 检查点里同时存初始参数和优化后参数，便于任意环境复现/继续训练
     saved_model = VariableSegmentHinge(
@@ -917,6 +1079,7 @@ def save_and_report(
     print_summary("总体", all_eval)
     print_summary("训练集", train_eval)
     print_summary("验证集", val_eval)
+    print_error_segments(all_eval["true_values"], all_eval["signed_errors"])
 
     # 打印绝对误差最大的 10 个样本，CSV行 可直接在原始数据里定位
     top_count = min(10, len(all_eval["absolute_errors"]))
@@ -936,6 +1099,8 @@ def save_and_report(
 
     print(f"\n优化参数：{param_path}")
     print(f"预测结果：{pred_path}")
+    if scatter_path:
+        print(f"预测诊断图：{scatter_path}")
     print(f"检查点：{checkpoint_path}")
     print(f"配置指标：{metrics_path}")
 

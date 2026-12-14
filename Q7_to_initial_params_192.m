@@ -8,7 +8,7 @@ function result = Q7_to_initial_params_192(q7Path, outputPath)
 clc;clear;close all;
 
 global HINGE_NUM_SEGMENTS
-HINGE_NUM_SEGMENTS = 10;   % 修改此处即可固定新的分段数，要求 >= 4
+HINGE_NUM_SEGMENTS = 9;   % 修改此处即可固定新的分段数，要求 >= 4
 
 if nargin < 1 || isempty(q7Path)
     q7Path = fullfile(fileparts(mfilename('fullpath')), 'Q7.csv');
