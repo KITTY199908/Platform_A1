@@ -451,6 +451,9 @@ class GenericOptimizer:
         mse_mode,
         knot_order_weight,
         slope_order_weight,
+        patience=PATIENCE,
+        anchor_per_start=False,
+        legacy_validation=False,
     ):
         self.X = np.asarray(X, dtype=np.float32)
         self.y = np.asarray(y, dtype=np.float32)
@@ -465,6 +468,10 @@ class GenericOptimizer:
         self.mse_mode = mse_mode
         self.knot_order_weight = float(knot_order_weight)
         self.slope_order_weight = float(slope_order_weight)
+        # 以下开关仅 A_model（复原 optimize_calibration.py）使用，默认值保持 B/C/D 行为不变
+        self.patience = int(patience)              # 连续几次评估无提升则早停
+        self.anchor_per_start = bool(anchor_per_start)  # 正则锚点=该起点初值（旧程序）
+        self.legacy_validation = bool(legacy_validation)  # 旧程序验证集 loss 计算方式
         # 以下三项在 run() 里根据训练数据填充
         self.weights = None      # 按力值直方图给样本加权，平衡各载荷段
         self.train_idx = None    # 训练集下标
@@ -549,6 +556,21 @@ class GenericOptimizer:
         )
         return loss, mse, knot_loss, slope_loss
 
+    def _validation_loss(self, model, X_val, Y_val):
+        """验证集纯 MSE（不乘样本权重、不加正则），用于早停与选优。
+
+        默认：val_pred(N,) 与 Y_val.squeeze(1)(N,) 的标准逐样本 MSE。
+        legacy_validation=True 时复刻 optimize_calibration.py 的写法：
+        val_pred 为 (N,)，Y_val 为 (N,1)，两者直接相减会广播成 (N,N)
+        再取均值（旧程序的“验证集逻辑”，A_model 用此开关保持一致）。
+        """
+        model.eval()
+        with torch.no_grad():
+            val_pred = model(X_val).sum(dim=1)
+            if self.legacy_validation:
+                return torch.mean((val_pred - Y_val) ** 2).item()
+            return torch.mean((val_pred - Y_val.squeeze(1)) ** 2).item()
+
     def _train_one(self, X, Y, X_val, Y_val, init_params, start_idx):
         """单起点训练：AdamW 主训练 → 早停 → LBFGS 精调 → 返回最佳结果。
 
@@ -556,14 +578,16 @@ class GenericOptimizer:
           1. epoch < 10%：学习率 warmup，从 0 线性升到 lr；
           2. epoch < 30%：冻结拐点，只学斜率；
           3. epoch == 30%：解冻拐点，学习率降到 0.3×；
-          4. 之后每 100 epoch 评估验证集，连续 10 次不提升则早停；
+          4. 之后每 100 epoch 评估验证集，连续 self.patience 次不提升则早停；
           5. 用历史最优权重做 LBFGS 精调（最多 60 步），再取最优。
         返回 (best_params, best_val_loss, evaluation, best_state)。
         """
         # 单起点训练
         model = VariableSegmentHinge(
             init_params,
-            anchor_params=self.init_params,
+            # 旧 optimize_calibration.py 的正则锚定“该起点扰动后的初值”；
+            # 默认仍锚定全局初始参数（仅影响第 2 个及之后的起点）
+            anchor_params=None if self.anchor_per_start else self.init_params,
         ).to(DEVICE)
         trainable = [p for p in model.parameters() if p.requires_grad]
         optimizer = optim.AdamW(trainable, lr=self.lr, weight_decay=0.0)
@@ -623,13 +647,8 @@ class GenericOptimizer:
 
             # 每 EVAL_EVERY(100) 个 epoch（以及最后一轮）评估一次验证集
             if epoch % EVAL_EVERY == 0 or epoch == self.epochs - 1:
-                model.eval()
-                with torch.no_grad():
-                    val_pred = model(X_val).sum(dim=1)
-                    # 验证 loss 用纯 MSE，不乘样本权重，便于跨起点比较
-                    val_loss = torch.mean(
-                        (val_pred - Y_val.squeeze(1)) ** 2
-                    ).item()
+                # 验证 loss 用纯 MSE，不乘样本权重，便于跨起点比较
+                val_loss = self._validation_loss(model, X_val, Y_val)
                 if val_loss < best_val_loss:
                     best_val_loss = val_loss
                     best_params = model.get_params()
@@ -647,7 +666,7 @@ class GenericOptimizer:
                     f"slope={slope_loss.item():.8e} | "
                     f"val_mse={val_loss:.8e}"
                 )
-                if no_improve >= PATIENCE:
+                if no_improve >= self.patience:
                     break
 
         # 回到历史最优权重，再做 LBFGS 精调
@@ -671,12 +690,7 @@ class GenericOptimizer:
                 return loss
 
             lbfgs.step(closure)
-            model.eval()
-            with torch.no_grad():
-                val_pred = model(X_val).sum(dim=1)
-                val_loss = torch.mean(
-                    (val_pred - Y_val.squeeze(1)) ** 2
-                ).item()
+            val_loss = self._validation_loss(model, X_val, Y_val)
             # 只有验证集确实变好才保留 LBFGS 结果，否则仍用 AdamW 最优
             if val_loss < best_val_loss:
                 best_val_loss = val_loss
@@ -1113,14 +1127,22 @@ def run_optimizer(
     mse_mode,
     knot_order_weight,
     slope_order_weight,
+    default_starts=None,
+    patience=None,
+    anchor_per_start=False,
+    legacy_validation=False,
 ):
-    """B/C/D 入口统一的启动函数：解析命令行 → 读数据 → 训练 → 落盘。
+    """B/C/D/A 入口统一的启动函数：解析命令行 → 读数据 → 训练 → 落盘。
 
-    阶段差异全部由调用方（B_model.py / C_model.py / D_model.py）传入：
+    阶段差异全部由调用方（*_model.py）传入：
       default_split_mode : "random" 或 "group"
       mse_mode           : "legacy" 或 "pointwise"（数学等价）
       knot_order_weight  : 拐点顺序惩罚权重
       slope_order_weight : 斜率单调惩罚权重
+      default_starts     : --starts 的默认值（None 时用全局 N_STARTS）
+      patience           : 早停容忍次数（None 时用全局 PATIENCE；A_model 传 5 复刻旧程序）
+      anchor_per_start   : 正则锚点是否取当前起点初值（旧程序为 True，默认 False）
+      legacy_validation  : 验证集 loss 是否按旧程序广播写法计算（默认 False）
     命令行可覆盖：--init-params/--data/--out/--epochs/--lr/--reg/--starts/--split-mode
     """
     parser = argparse.ArgumentParser(description=description)
@@ -1138,7 +1160,11 @@ def run_optimizer(
     parser.add_argument("--epochs", type=int, default=EPOCHS)
     parser.add_argument("--lr", type=float, default=LEARNING_RATE)
     parser.add_argument("--reg", type=float, default=REGULARIZATION)
-    parser.add_argument("--starts", type=int, default=N_STARTS)
+    parser.add_argument(
+        "--starts",
+        type=int,
+        default=N_STARTS if default_starts is None else int(default_starts),
+    )
     parser.add_argument(
         "--split-mode",
         choices=("group", "random"),
@@ -1180,6 +1206,9 @@ def run_optimizer(
         mse_mode=mse_mode,
         knot_order_weight=knot_order_weight,
         slope_order_weight=slope_order_weight,
+        patience=PATIENCE if patience is None else int(patience),
+        anchor_per_start=anchor_per_start,
+        legacy_validation=legacy_validation,
     )
     result = worker.run()
     save_and_report(
