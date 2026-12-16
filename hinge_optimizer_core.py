@@ -60,6 +60,11 @@ MIN_K_GAP = 25                # 相邻拐点最小间隔（ADC），软约束 + 
 RANDOM_SEED = 42              # 全局随机种子，保证划分/初始化可复现
 GROUP_LOW_FORCE_THRESHOLD = 0.15   # 力值 ≤0.15 N 视为“空载”，用它切分加载片段
 GROUP_MIN_REST_SAMPLES = 3         # 空载段至少连续 3 个样本才作为片段分隔
+# 空间监督网格：192 通道按 16 行 × 12 列排列，通道编号 row-major
+# 顺序与界面 config.SENSOR_ROWS / SENSOR_COLS、基线 reshape 完全一致
+SPATIAL_ROWS = 16
+SPATIAL_COLS = 12
+FULL_SCALE_RATIO = 2.0             # 全 4095 虚拟输入总力上限 = 该系数 × y_max
 # 有 CUDA 就用 GPU；注意 GPU 训练结果与 CPU 可能有极小的浮点差异
 DEVICE = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
@@ -71,10 +76,11 @@ DEVICE = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 # 命令行 --init-params / --data / --out 可临时覆盖这两个默认值。
 # ============================================================================
 DEFAULT_INITIAL_PARAMS_CSV = (
-    r"C:\Users\MSI-1\Desktop\Tac_calib_V1\step_1\initial_params_192x14.csv"
+    r"C:\Users\MSI-1\Desktop\Tac_calib_V1\step_1\initial_params_192x8.csv" 
 )
 DEFAULT_TRAINING_DATA_CSV = (
-    r"C:\Users\MSI-1\Desktop\Tac_calib_V1\step_1\training_data.csv"
+    #r"C:\Users\MSI-1\Desktop\Tac_calib_V1\step_1\training_data.csv"
+    r"C:\Users\MSI-1\Desktop\Tac_calib_V1\dataset\s1\calibration\training_all.csv"
 )
 
 # 数据读取：参数矩阵与训练 CSV 的读取/校验
@@ -196,6 +202,34 @@ def load_training_data(path):
     print(f"力值范围：{y.min():.6f} ~ {y.max():.6f} N")
     print(f"ADC范围：{X.min():.3f} ~ {X.max():.3f}")
     return X, y, source_rows
+
+
+def spatial_grid_smoothness(values):
+    """按 16×12 网格计算四邻域平方差均值（空间平滑损失的基础算子）。
+
+    参数 ``values`` 最后一维必须正好是 192 个通道，其余维可以是任意批量/
+    参数列。例：
+      * values.shape = (N, 192)  → 每样本通道力图的平滑度；
+      * values.shape = (S, 192)  → 每段参数的平滑度（调用方先转置）。
+    返回横向、纵向相邻通道差平方的均值（两者再平均），越小说明相邻
+    通道越接近，越大说明空间变化越剧烈。
+    """
+    if values.shape[-1] != SPATIAL_ROWS * SPATIAL_COLS:
+        raise ValueError(
+            f"空间网格需要 {SPATIAL_ROWS * SPATIAL_COLS} 个通道，"
+            f"实际最后一维为 {values.shape[-1]}。"
+        )
+    grid = values.reshape(
+        *values.shape[:-1], SPATIAL_ROWS, SPATIAL_COLS
+    )
+    horizontal = (
+        grid[..., :, 1:] - grid[..., :, :-1]
+    ).pow(2).mean()
+    vertical = (
+        grid[..., 1:, :] - grid[..., :-1, :]
+    ).pow(2).mean()
+    return 0.5 * (horizontal + vertical)
+
 
 # 加载片段划分
 def build_loading_groups(y):
@@ -324,11 +358,14 @@ class VariableSegmentHinge(nn.Module):
             k_i = ADC_MAX_VALUE * sigmoid(u_i)  # 0~4095
       * b（params[0]）不训练，恒为 0。
       * anchor 是初始参数（全部通道），用于 reg_loss 把参数拉回初值。
+      * slope_cap 可选（D 阶段有界斜率）：给出后斜率不再是 softplus，
+        而是 ``1e-6 + (slope_cap-1e-6)*sigmoid(u)``，即每段斜率严格落在
+        (0, slope_cap) 内，避免最后一段斜率无限增大导致外推爆炸。
     """
 
-    def __init__(self, init_params, anchor_params=None):
+    def __init__(self, init_params, anchor_params=None, slope_cap=None):
         super().__init__()
-        init = np.asarray(init_params, dtype=np.float32)
+        init = np.asarray(init_params, dtype=np.float32).copy()
         if init.ndim != 2 or init.shape[1] % 2 != 0:
             raise ValueError(f"参数矩阵形状无效：{init.shape}")
 
@@ -336,7 +373,7 @@ class VariableSegmentHinge(nn.Module):
         self.num_params = init.shape[1]
         if anchor_params is None:
             anchor_params = init
-        anchor = np.asarray(anchor_params, dtype=np.float32)
+        anchor = np.asarray(anchor_params, dtype=np.float32).copy()
         if anchor.shape != init.shape:
             raise ValueError("正则锚点与初始参数形状不一致。")
 
@@ -344,10 +381,42 @@ class VariableSegmentHinge(nn.Module):
         unconstrained = np.empty(init.shape, dtype=np.float64)
         eps = 1e-6
         slope_end = 1 + self.num_segments
-        for i in range(1, slope_end):
-            value = np.clip(init[:, i], eps, None)
-            # softplus 的反函数：u = x + log(1 - exp(-x))，保证 softplus(u)=x
-            unconstrained[:, i] = value + np.log(-np.expm1(-value))
+        self.bounded_slope = slope_cap is not None
+        if self.bounded_slope:
+            cap = float(slope_cap)
+            if cap <= 2.0 * eps:
+                raise ValueError(
+                    f"有界斜率上限必须大于{2.0 * eps}，当前为{cap}。"
+                )
+            # 上限作为 buffer 随模型移动设备；斜率参数化使用它
+            self.register_buffer(
+                "slope_cap", torch.tensor(cap, dtype=torch.float32)
+            )
+            span = cap - eps
+            # 初值/锚点中超过上限的斜率裁剪到 cap-eps，否则反变换不可达；
+            # 这样 reg_loss 的目标也一定是参数化能到达的点。
+            for matrix in (init, anchor):
+                matrix[:, 1:slope_end] = np.clip(
+                    matrix[:, 1:slope_end],
+                    eps,
+                    eps + span * (1.0 - 1e-6),
+                )
+            for i in range(1, slope_end):
+                probability = (
+                    init[:, i].astype(np.float64) - eps
+                ) / span
+                probability = np.clip(
+                    probability, eps, 1.0 - eps
+                )
+                # sigmoid 的反函数（logit）
+                unconstrained[:, i] = np.log(
+                    probability / (1.0 - probability)
+                )
+        else:
+            for i in range(1, slope_end):
+                value = np.clip(init[:, i], eps, None)
+                # softplus 的反函数：u = x + log(1 - exp(-x))，保证 softplus(u)=x
+                unconstrained[:, i] = value + np.log(-np.expm1(-value))
         for i in range(slope_end, self.num_params):
             probability = np.clip(
                 init[:, i] / ADC_MAX_VALUE,
@@ -380,10 +449,19 @@ class VariableSegmentHinge(nn.Module):
         knots[i]  : 第 i+1 个拐点 ADC 值（sigmoid 后在 0~4095）
         """
         slope_end = 1 + self.num_segments
-        slopes = [
-            torch.nn.functional.softplus(self.params[i]) + 1e-6
-            for i in range(1, slope_end)
-        ]
+        if self.bounded_slope:
+            # 有界斜率：1e-6 + (cap-1e-6)*sigmoid(u)，严格在 (0, cap) 内
+            slopes = [
+                1e-6 + (self.slope_cap - 1e-6) * torch.sigmoid(
+                    self.params[i]
+                )
+                for i in range(1, slope_end)
+            ]
+        else:
+            slopes = [
+                torch.nn.functional.softplus(self.params[i]) + 1e-6
+                for i in range(1, slope_end)
+            ]
         knots = [
             ADC_MAX_VALUE * torch.sigmoid(self.params[i])
             for i in range(slope_end, self.num_params)
@@ -454,6 +532,13 @@ class GenericOptimizer:
         patience=PATIENCE,
         anchor_per_start=False,
         legacy_validation=False,
+        spatial_param_weight=0.0,
+        spatial_force_weight=0.0,
+        concavity_weight=0.0,
+        last_knot_weight=0.0,
+        full_scale_weight=0.0,
+        full_scale_ratio=FULL_SCALE_RATIO,
+        slope_cap_factor=None,
     ):
         self.X = np.asarray(X, dtype=np.float32)
         self.y = np.asarray(y, dtype=np.float32)
@@ -472,10 +557,26 @@ class GenericOptimizer:
         self.patience = int(patience)              # 连续几次评估无提升则早停
         self.anchor_per_start = bool(anchor_per_start)  # 正则锚点=该起点初值（旧程序）
         self.legacy_validation = bool(legacy_validation)  # 旧程序验证集 loss 计算方式
+        # 以下开关仅 D_model（空间监督方案）使用，默认 0/None = 完全关闭，
+        # 因此 A/B/C 的训练过程和结果不会受影响。
+        self.spatial_param_weight = float(spatial_param_weight)
+        self.spatial_force_weight = float(spatial_force_weight)
+        self.concavity_weight = float(concavity_weight)
+        self.last_knot_weight = float(last_knot_weight)
+        self.full_scale_weight = float(full_scale_weight)
+        self.full_scale_ratio = float(full_scale_ratio)
+        self.slope_cap_factor = (
+            None if slope_cap_factor is None else float(slope_cap_factor)
+        )
+        if self.slope_cap_factor is not None and self.slope_cap_factor <= 0:
+            self.slope_cap_factor = None
         # 以下三项在 run() 里根据训练数据填充
         self.weights = None      # 按力值直方图给样本加权，平衡各载荷段
         self.train_idx = None    # 训练集下标
         self.val_idx = None      # 验证集下标
+        self.x_support = None    # 每通道训练集 ADC 最大值（末拐点支撑约束用）
+        self.y_max = None        # 训练数据最大力值（有界斜率/虚拟输入约束用）
+        self.slope_cap = None    # 有界斜率上限（N/ADC），run() 中计算
 
     @staticmethod
     def evaluate_model(model, X, y, source_rows):
@@ -503,11 +604,20 @@ class GenericOptimizer:
             "source_rows": np.asarray(source_rows, dtype=np.int64),
         }
 
-    def _loss(self, model, X, Y, reg_value):
-        """总损失 = 加权 MSE + 拐点顺序惩罚 + 斜率顺序惩罚 + 参数正则。
+    def _loss(self, model, X, Y, reg_value, spatial_scale=1.0):
+        """总损失 = 加权 MSE + 拐点顺序 + 斜率顺序 + 参数正则 + D 空间项。
 
         MSE 权重：1/(y+1) 降低大载荷的绝对误差影响，再乘样本直方图权重。
         mse_mode="legacy"/"pointwise" 数学等价，只是张量形状不同（历史代码）。
+
+        以下五项仅当对应权重 >0 时计算（D_model 启用，默认全部为 0）：
+          * spatial_param  : 相邻通道参数改动量（相对初值）的空间平滑；
+          * spatial_force  : 每样本归一化通道力图的四邻域空间平滑；
+          * concavity      : 相邻段斜率增加惩罚（鼓励斜率不增/凹形饱和）；
+          * last_knot      : 最后拐点超出该通道数据 ADC 最大值的惩罚；
+          * full_scale     : 全 4095 虚拟输入的总力上限惩罚（可选兜底）。
+        这些新项统一乘以 spatial_scale（训练 30%~50% epoch 线性 ramp 到 1），
+        避免一开始就压制纯数据拟合；返回 (loss, 各分量字典)。
         """
         ch_out = model(X)
         target = Y.squeeze(1)
@@ -548,13 +658,119 @@ class GenericOptimizer:
                 for i in range(len(slopes) - 1)
             ).mean()
 
+        # ---------------- D 阶段：空间监督 + 末段约束 ----------------
+        # 所有新项默认权重 0，此时以下分支都不执行，A/B/C 的 loss 与原版一致
+        spatial_param_loss = torch.zeros((), device=DEVICE)
+        spatial_force_loss = torch.zeros((), device=DEVICE)
+        concavity_loss = torch.zeros((), device=DEVICE)
+        support_loss = torch.zeros((), device=DEVICE)
+        full_scale_loss = torch.zeros((), device=DEVICE)
+
+        if self.spatial_param_weight > 0 and len(slopes) > 0:
+            # 斜率按初值归一化（分母设 1e-3 下限，避免初值接近 1e-6 时放大失控）
+            current_slopes = torch.stack(slopes, dim=1)       # (192,S)
+            anchor_slopes = model.anchor[:, 1:1 + len(slopes)]
+            delta_slopes = (
+                current_slopes - anchor_slopes
+            ) / anchor_slopes.clamp_min(1e-3)
+            param_smooth = spatial_grid_smoothness(delta_slopes.T)
+            if len(knots) > 0:
+                current_knots = torch.stack(knots, dim=1)
+                start = 1 + len(slopes)
+                anchor_knots = model.anchor[:, start:start + len(knots)]
+                delta_knots = (
+                    current_knots - anchor_knots
+                ) / ADC_MAX_VALUE
+                # 斜率、拐点两部分的平滑度取平均
+                param_smooth = 0.5 * (
+                    param_smooth
+                    + spatial_grid_smoothness(delta_knots.T)
+                )
+            spatial_param_loss = (
+                self.spatial_param_weight * spatial_scale * param_smooth
+            )
+
+        if self.spatial_force_weight > 0:
+            # 每样本把通道力归一化成占比图 p，鼓励相邻通道占比接近；
+            # p 量级约 1/有效通道数，乘 NUM_CHANNELS 后与 MSE 同量级可调
+            total_force_map = ch_out.sum(dim=1, keepdim=True)
+            force_share = ch_out / (total_force_map + 1e-8)
+            force_smooth = spatial_grid_smoothness(force_share)
+            spatial_force_loss = (
+                self.spatial_force_weight
+                * spatial_scale
+                * NUM_CHANNELS
+                * force_smooth
+            )
+
+        if self.concavity_weight > 0 and len(slopes) > 1:
+            concavity_loss = self.concavity_weight * spatial_scale * sum(
+                torch.relu(
+                    (slopes[i + 1] - slopes[i])
+                    / (slopes[i] + slopes[i + 1] + 1e-8)
+                )
+                for i in range(len(slopes) - 1)
+            ).mean()
+
+        if (
+            self.last_knot_weight > 0
+            and len(knots) > 0
+            and self.x_support is not None
+        ):
+            # 只在训练集确实有响应的通道上约束，避免惩罚从未激活的通道；
+            # 最后拐点超过该通道数据最大 ADC 的部分按满量程归一化
+            active = self.x_support > MIN_K_GAP
+            if bool(active.any()):
+                excess = torch.relu(
+                    knots[-1] - self.x_support
+                ) / ADC_MAX_VALUE
+                support_loss = (
+                    self.last_knot_weight
+                    * spatial_scale
+                    * excess[active].mean()
+                )
+
+        if self.full_scale_weight > 0 and self.y_max is not None:
+            # 可选兜底：所有通道都推到 4095 的虚拟输入，总力不应超过
+            # full_scale_ratio * y_max；权重默认 0（关闭），避免扭曲正常拟合
+            virtual = torch.full(
+                (1, NUM_CHANNELS),
+                ADC_MAX_VALUE,
+                dtype=X.dtype,
+                device=X.device,
+            )
+            virtual_total = model(virtual).sum()
+            limit = max(self.y_max * self.full_scale_ratio, 1e-6)
+            full_scale_loss = (
+                self.full_scale_weight
+                * spatial_scale
+                * torch.relu(virtual_total / limit - 1.0).pow(2)
+            )
+
+        reg_loss = model.reg_loss(reg_value)
         loss = (
             mse
             + knot_loss
             + slope_loss
-            + model.reg_loss(reg_value)
+            + reg_loss
+            + spatial_param_loss
+            + spatial_force_loss
+            + concavity_loss
+            + support_loss
+            + full_scale_loss
         )
-        return loss, mse, knot_loss, slope_loss
+        components = {
+            "mse": mse,
+            "knot": knot_loss,
+            "slope": slope_loss,
+            "reg": reg_loss,
+            "spatial_param": spatial_param_loss,
+            "spatial_force": spatial_force_loss,
+            "concavity": concavity_loss,
+            "knot_support": support_loss,
+            "full_scale": full_scale_loss,
+        }
+        return loss, components
 
     def _validation_loss(self, model, X_val, Y_val):
         """验证集纯 MSE（不乘样本权重、不加正则），用于早停与选优。
@@ -588,6 +804,8 @@ class GenericOptimizer:
             # 旧 optimize_calibration.py 的正则锚定“该起点扰动后的初值”；
             # 默认仍锚定全局初始参数（仅影响第 2 个及之后的起点）
             anchor_params=None if self.anchor_per_start else self.init_params,
+            # D 阶段有界斜率：给出 slope_cap 时每段斜率被参数化限制在 cap 内
+            slope_cap=self.slope_cap,
         ).to(DEVICE)
         trainable = [p for p in model.parameters() if p.requires_grad]
         optimizer = optim.AdamW(trainable, lr=self.lr, weight_decay=0.0)
@@ -637,8 +855,16 @@ class GenericOptimizer:
                 )
                 reg_value = self.reg * decay
 
-            loss, mse, knot_loss, slope_loss = self._loss(
-                model, X, Y, reg_value
+            # D 空间项在 30%~50% epoch 线性 ramp（拐点解冻后逐步加入），
+            # 默认关闭时 _loss 中全部为 0，不影响 A/B/C
+            spatial_progress = epoch / max(1, self.epochs)
+            spatial_scale = min(
+                1.0,
+                max(0.0, (spatial_progress - FREEZE_K_RATIO)
+                    / max(1e-9, 0.2)),
+            )
+            loss, parts = self._loss(
+                model, X, Y, reg_value, spatial_scale=spatial_scale
             )
             loss.backward()
             torch.nn.utils.clip_grad_norm_(trainable, max_norm=1.0) #梯度裁剪
@@ -657,14 +883,31 @@ class GenericOptimizer:
                 else:
                     no_improve += 1
 
+                extra = ""
+                if any(weight > 0 for weight in (
+                    self.spatial_param_weight,
+                    self.spatial_force_weight,
+                    self.concavity_weight,
+                    self.last_knot_weight,
+                    self.full_scale_weight,
+                )):
+                    extra = (
+                        f" | spar={parts['spatial_param'].item():.4e}"
+                        f" sforce={parts['spatial_force'].item():.4e}"
+                        f" concav={parts['concavity'].item():.4e}"
+                        f" ksup={parts['knot_support'].item():.4e}"
+                        f" full={parts['full_scale'].item():.4e}"
+                        f" ramp={spatial_scale:.2f}"
+                    )
                 print(
                     f"[起点 {start_idx + 1}] "
                     f"epoch={epoch:5d}/{self.epochs} | "
                     f"loss={loss.item():.8e} | "
-                    f"mse={mse.item():.8e} | "
-                    f"knot={knot_loss.item():.8e} | "
-                    f"slope={slope_loss.item():.8e} | "
+                    f"mse={parts['mse'].item():.8e} | "
+                    f"knot={parts['knot'].item():.8e} | "
+                    f"slope={parts['slope'].item():.8e} | "
                     f"val_mse={val_loss:.8e}"
+                    f"{extra}"
                 )
                 if no_improve >= self.patience:
                     break
@@ -684,8 +927,10 @@ class GenericOptimizer:
 
             def closure():
                 lbfgs.zero_grad()
-                # 精调阶段用原始正则（不衰减），loss 与主训练一致
-                loss, _, _, _ = self._loss(model, X, Y, self.reg)
+                # 精调阶段用原始正则（不衰减），已有空间项保持开启（scale=1）
+                loss, _ = self._loss(
+                    model, X, Y, self.reg, spatial_scale=1.0
+                )
                 loss.backward()
                 return loss
 
@@ -757,6 +1002,43 @@ class GenericOptimizer:
             weights, dtype=torch.float32, device=DEVICE
         )
 
+        # ---------------- D 阶段约束所需的训练数据统计 ----------------
+        # 末拐点支撑：每通道训练集最大 ADC（仅用训练集，避免验证集泄漏）
+        self.x_support = torch.tensor(
+            X_train.max(axis=0), dtype=torch.float32, device=DEVICE
+        )
+        self.y_max = float(np.max(self.y))
+        if self.slope_cap_factor is not None:
+            # 有界斜率上限：每通道每段斜率 ≤ factor × y_max / ADC满量程
+            self.slope_cap = (
+                self.slope_cap_factor * self.y_max / ADC_MAX_VALUE
+            )
+            n_over = int(np.sum(
+                self.init_params[:, 1:1 + self.num_segments] > self.slope_cap
+            ))
+            print(
+                f"[D有界斜率] 上限={self.slope_cap:.6g} N/ADC"
+                f"（{self.slope_cap_factor:g}×y_max/{ADC_MAX_VALUE:g}），"
+                f"初值有{n_over}个斜率超过上限，按上限裁剪后训练"
+            )
+        spatial_enabled = any(weight > 0 for weight in (
+            self.spatial_param_weight,
+            self.spatial_force_weight,
+            self.concavity_weight,
+            self.last_knot_weight,
+            self.full_scale_weight,
+        ))
+        if spatial_enabled:
+            print(
+                "[D空间监督] "
+                f"参数平滑={self.spatial_param_weight:g} | "
+                f"力场平滑={self.spatial_force_weight:g} | "
+                f"凹性={self.concavity_weight:g} | "
+                f"末拐点支撑={self.last_knot_weight:g} | "
+                f"全量程兜底={self.full_scale_weight:g} | "
+                "新项在30%~50%epoch线性启用"
+            )
+
         global_best = None
         slope_start = 1
         slope_end = 1 + self.num_segments
@@ -810,6 +1092,8 @@ class GenericOptimizer:
                     "start_idx": start_idx,
                     "model_state_dict": state,
                     "val_idx": self.val_idx,
+                    # D 阶段有界斜率上限随结果返回，保存 checkpoint 时复用
+                    "slope_cap": self.slope_cap,
                 }
                 print(
                     f"[多起点] 起点{start_idx + 1}刷新最佳，"
@@ -1052,6 +1336,8 @@ def save_and_report(
     saved_model = VariableSegmentHinge(
         params,
         anchor_params=initial_params,
+        # D 有界斜率结果需要按同样的参数化保存 state_dict
+        slope_cap=result.get("slope_cap"),
     )
     checkpoint_path = os.path.join(
         output_dir, "model_checkpoint.pt"
@@ -1065,6 +1351,7 @@ def save_and_report(
         "optimized_params": torch.as_tensor(
             params, dtype=torch.float32
         ).cpu(),
+        "slope_cap": result.get("slope_cap"),
         "model_state_dict": {
             key: value.detach().cpu()
             for key, value in saved_model.state_dict().items()
@@ -1072,13 +1359,16 @@ def save_and_report(
     }, checkpoint_path)
 
     metrics_path = os.path.join(output_dir, "metrics.json")
+    metrics_payload = {
+        "profile": profile_name,
+        "num_segments": num_segments,
+        "best_start": int(result["start_idx"] + 1),
+        "best_validation_mse": float(result["val_loss"]),
+    }
+    if result.get("slope_cap") is not None:
+        metrics_payload["slope_cap"] = float(result["slope_cap"])
     with open(metrics_path, "w", encoding="utf-8") as file:
-        json.dump({
-            "profile": profile_name,
-            "num_segments": num_segments,
-            "best_start": int(result["start_idx"] + 1),
-            "best_validation_mse": float(result["val_loss"]),
-        }, file, ensure_ascii=False, indent=2)
+        json.dump(metrics_payload, file, ensure_ascii=False, indent=2)
 
     def print_summary(name, item):
         """按“名称: R2 | MAE | RMSE | MaxError”格式打印一组指标。"""
@@ -1131,6 +1421,13 @@ def run_optimizer(
     patience=None,
     anchor_per_start=False,
     legacy_validation=False,
+    spatial_param_weight=0.0,
+    spatial_force_weight=0.0,
+    concavity_weight=0.0,
+    last_knot_weight=0.0,
+    full_scale_weight=0.0,
+    full_scale_ratio=FULL_SCALE_RATIO,
+    slope_cap_factor=None,
 ):
     """B/C/D/A 入口统一的启动函数：解析命令行 → 读数据 → 训练 → 落盘。
 
@@ -1143,7 +1440,16 @@ def run_optimizer(
       patience           : 早停容忍次数（None 时用全局 PATIENCE；A_model 传 5 复刻旧程序）
       anchor_per_start   : 正则锚点是否取当前起点初值（旧程序为 True，默认 False）
       legacy_validation  : 验证集 loss 是否按旧程序广播写法计算（默认 False）
-    命令行可覆盖：--init-params/--data/--out/--epochs/--lr/--reg/--starts/--split-mode
+      ---- 以下仅 D_model（空间监督方案）使用，默认 0/None 关闭 ----
+      spatial_param_weight : 相邻通道参数改动量的空间平滑权重
+      spatial_force_weight : 归一化通道力图的四邻域空间平滑权重
+      concavity_weight     : 相邻段斜率增加惩罚权重（鼓励凹形饱和）
+      last_knot_weight     : 最后拐点超过该通道数据最大 ADC 的惩罚权重
+      full_scale_weight    : 全 4095 虚拟输入超出力上限的惩罚权重
+      full_scale_ratio     : 全 4095 总力上限 = ratio × y_max
+      slope_cap_factor     : 有界斜率上限系数（cap=factor×y_max/4095，None 关闭）
+    命令行可覆盖：--init-params/--data/--out/--epochs/--lr/--reg/--starts/--split-mode，
+    以及上述空间项对应的 --spatial-param-weight 等（默认取入口脚本传入值）。
     """
     parser = argparse.ArgumentParser(description=description)
     parser.add_argument(
@@ -1170,10 +1476,54 @@ def run_optimizer(
         choices=("group", "random"),
         default=default_split_mode,
     )
+    # D 空间监督相关选项（默认由入口脚本决定；命令行可临时覆盖调试）
+    parser.add_argument(
+        "--spatial-param-weight",
+        type=float,
+        default=spatial_param_weight,
+    )
+    parser.add_argument(
+        "--spatial-force-weight",
+        type=float,
+        default=spatial_force_weight,
+    )
+    parser.add_argument(
+        "--concavity-weight",
+        type=float,
+        default=concavity_weight,
+    )
+    parser.add_argument(
+        "--last-knot-weight",
+        type=float,
+        default=last_knot_weight,
+    )
+    parser.add_argument(
+        "--full-scale-weight",
+        type=float,
+        default=full_scale_weight,
+    )
+    parser.add_argument(
+        "--full-scale-ratio",
+        type=float,
+        default=full_scale_ratio,
+    )
+    parser.add_argument(
+        "--slope-cap-factor",
+        type=float,
+        default=0.0 if slope_cap_factor is None else float(slope_cap_factor),
+    )
     args = parser.parse_args()
 
     if args.epochs <= 0 or args.lr <= 0 or args.starts <= 0 or args.reg < 0:
         raise ValueError("epochs、lr、starts必须大于0，reg不能小于0。")
+    if any(weight < 0 for weight in (
+        args.spatial_param_weight,
+        args.spatial_force_weight,
+        args.concavity_weight,
+        args.last_knot_weight,
+        args.full_scale_weight,
+    )):
+        raise ValueError("空间监督权重不能小于0。")
 
     # 固定随机种子：数据划分与多起点扰动都可复现（CPU/GPU 浮点细节除外）
     torch.manual_seed(RANDOM_SEED)
@@ -1209,6 +1559,15 @@ def run_optimizer(
         patience=PATIENCE if patience is None else int(patience),
         anchor_per_start=anchor_per_start,
         legacy_validation=legacy_validation,
+        spatial_param_weight=args.spatial_param_weight,
+        spatial_force_weight=args.spatial_force_weight,
+        concavity_weight=args.concavity_weight,
+        last_knot_weight=args.last_knot_weight,
+        full_scale_weight=args.full_scale_weight,
+        full_scale_ratio=args.full_scale_ratio,
+        slope_cap_factor=(
+            args.slope_cap_factor if args.slope_cap_factor > 0 else None
+        ),
     )
     result = worker.run()
     save_and_report(
